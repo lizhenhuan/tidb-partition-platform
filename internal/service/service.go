@@ -60,31 +60,24 @@ func (s *Service) Preview(ctx context.Context, operator, triggerType, mode strin
 	now := time.Now().In(s.Loc)
 	items := make([]model.Item, 0, len(configs))
 	for _, cfg := range configs {
-		actions := []string{planner.ActionDrop}
-		if planner.PrecreateEnabled(cfg) {
-			actions = append(actions, planner.ActionAdd)
-		}
-		meta, err := s.loadMeta(ctx, cfg, planner.PrecreateEnabled(cfg))
-		for _, action := range actions {
-			var it model.Item
-			if err != nil {
-				it = model.Item{
-					Action:        action,
-					TableSchema:   cfg.TableSchema,
-					TableName:     cfg.TableName,
-					RetentionDays: cfg.RetentionDays,
-					Partitions:    []model.PartitionBound{},
-					Status:        "skipped",
-					Note:          "读取元数据失败: " + err.Error(),
-				}
-				if action == planner.ActionDrop {
-					it.CutoffTime = now.AddDate(0, 0, -cfg.RetentionDays).Format(planner.DisplayLayout)
-				}
-			} else {
-				it = planner.PlanItem(action, cfg, meta, now, s.Loc)
+		var it model.Item
+		meta, err := tidbmeta.Load(ctx, s.DB, cfg.TableSchema, cfg.TableName)
+		if err != nil {
+			it = model.Item{
+				Action:        planner.ActionDrop,
+				TableSchema:   cfg.TableSchema,
+				TableName:     cfg.TableName,
+				RetentionDays: cfg.RetentionDays,
+				Partitions:    []model.PartitionBound{},
+				Status:        "skipped",
+				Note:          "读取元数据失败: " + err.Error(),
+				CutoffTime:    now.AddDate(0, 0, -cfg.RetentionDays).Format(planner.DisplayLayout),
 			}
-			items = append(items, it)
+		} else {
+			it = planner.PlanTable(cfg, meta, now, s.Loc)
+			it.Action = planner.ActionDrop
 		}
+		items = append(items, it)
 	}
 	status := "pending_confirm"
 	if mode == "dry_run" {
@@ -142,6 +135,14 @@ func (s *Service) Confirm(ctx context.Context, planID int64, operator string) (*
 	if plan.Status != "pending_confirm" {
 		return nil, fmt.Errorf("计划当前状态为 %s，只有待确认的计划可以执行", plan.Status)
 	}
+	for _, it := range plan.Items {
+		if it.ActionOrDefault() == planner.ActionAdd {
+			msg := "该计划包含旧版预创建项，预创建已拆分至独立页面，请重新生成清理计划"
+			_ = s.Store.SetPlanStatus(ctx, plan.ID, "expired", msg)
+			s.Store.AddAudit(ctx, operator, "execute_plan_rejected", plan.PlanNo, "legacy add item present")
+			return nil, errors.New(msg)
+		}
+	}
 
 	lockName := "cluster_ddl"
 	owner := fmt.Sprintf("%s@%s:%d", operator, plan.PlanNo, time.Now().UnixNano())
@@ -163,7 +164,7 @@ func (s *Service) Confirm(ctx context.Context, planID int64, operator string) (*
 			_ = s.Store.SetPlanStatus(ctx, plan.ID, "failed", msg)
 			return nil, errors.New(msg)
 		}
-		meta, err := s.loadMeta(ctx, *cfg, it.ActionOrDefault() == planner.ActionAdd)
+		meta, err := tidbmeta.Load(ctx, s.DB, it.TableSchema, it.TableName)
 		fresh[i] = replanForConfirm(it, *cfg, meta, err, now, s.Loc)
 	}
 
@@ -249,30 +250,6 @@ func (s *Service) Confirm(ctx context.Context, planID int64, operator string) (*
 	return s.Store.GetPlan(ctx, plan.ID)
 }
 
-// loadMeta reads table metadata; when checkMax is set it also probes whether the
-// trailing MAXVALUE partition is empty (needed before pre-creating partitions).
-// A failed MAXVALUE probe never fails the load: it is recorded in meta.MaxValueErr and only
-// the add item is degraded to skipped, so expired-partition cleanup keeps working.
-func (s *Service) loadMeta(ctx context.Context, cfg model.Config, checkMax bool) (*tidbmeta.TableMeta, error) {
-	meta, err := tidbmeta.Load(ctx, s.DB, cfg.TableSchema, cfg.TableName)
-	if err != nil || !checkMax || !meta.Exists {
-		return meta, err
-	}
-	if err := tidbmeta.CheckMaxValue(ctx, s.DB, meta); err != nil {
-		meta.MaxValueChecked = false
-		meta.MaxValueErr = err.Error()
-		s.Log.Warn("check maxvalue partition failed", "schema", cfg.TableSchema, "table", cfg.TableName, "error", err)
-	}
-	if ok, ver, err := s.reorganizeSupport(ctx); err != nil {
-		meta.ReorganizeErr = err.Error()
-		s.Log.Warn("check tidb version failed", "error", err)
-	} else if !ok {
-		meta.ReorganizeUnsupported = true
-		meta.ServerVersion = ver
-	}
-	return meta, nil
-}
-
 // reorganizeSupport caches SELECT VERSION() once so previews/confirms do not query it per table.
 // Errors are not cached, and callers must fail closed (skip REORGANIZE) when the version is unknown.
 func (s *Service) reorganizeSupport(ctx context.Context) (bool, string, error) {
@@ -291,66 +268,30 @@ func (s *Service) reorganizeSupport(ctx context.Context) (bool, string, error) {
 	return ok, ver, nil
 }
 
-// replanForConfirm re-evaluates one stored plan item against current metadata.
-// Add items reuse the base time persisted at preview (CutoffTime) so that crossing
-// midnight / a month boundary does not alter the plan.
+// replanForConfirm re-evaluates one stored drop item against current metadata.
 func replanForConfirm(stored model.Item, cfg model.Config, meta *tidbmeta.TableMeta, metaErr error, now time.Time, loc *time.Location) model.Item {
-	action := stored.ActionOrDefault()
 	var it model.Item
-	switch {
-	case metaErr != nil:
+	if metaErr != nil {
 		it = model.Item{
-			Action: action, TableSchema: stored.TableSchema, TableName: stored.TableName, RetentionDays: stored.RetentionDays,
+			Action: planner.ActionDrop, TableSchema: stored.TableSchema, TableName: stored.TableName, RetentionDays: stored.RetentionDays,
 			Partitions: []model.PartitionBound{}, Status: "skipped",
 			Note: "读取元数据失败: " + metaErr.Error(),
 		}
-	case action == planner.ActionAdd:
-		base := now
-		if t, err := time.ParseInLocation(planner.DisplayLayout, stored.CutoffTime, loc); err == nil {
-			base = t
-		}
-		it = planner.PlanPrecreateUntil(cfg, meta, base, loc)
-	default:
-		it = planner.PlanItem(action, cfg, meta, now, loc)
+	} else {
+		it = planner.PlanTable(cfg, meta, now, loc)
+		it.Action = planner.ActionDrop
 	}
 	it.ID = stored.ID
 	it.PlanID = stored.PlanID
 	return it
 }
 
-// reconcile compares re-planned items with the stored plan.
-//   - drop items: any change expires the whole plan (unchanged semantics; the hash is computed
-//     over fresh drop items + stored add items, so it equals the preview hash iff drops are unchanged).
-//   - add items: a change (boundary moved, MAXVALUE probe failed / now non-empty, config changed)
-//     only skips that add item; the drop items still execute.
+// reconcile compares re-planned drop items with the stored plan snapshot.
+// Any metadata change expires the whole plan.
 func reconcile(stored, fresh []model.Item, snapshot string) (items []model.Item, expired bool) {
 	items = make([]model.Item, len(fresh))
-	check := make([]model.Item, len(fresh))
-	for i := range fresh {
-		items[i] = fresh[i]
-		if stored[i].ActionOrDefault() == planner.ActionAdd {
-			check[i] = stored[i]
-			if fresh[i].Status != stored[i].Status || fresh[i].SQLText != stored[i].SQLText {
-				if stored[i].Status == "pending" {
-					reason := "预建条件在预览后发生变化，本次跳过，请重新生成计划"
-					if fresh[i].Note != "" {
-						reason += "（" + fresh[i].Note + "）"
-					}
-					items[i].Status = "skipped"
-					items[i].SQLText = ""
-					items[i].Partitions = []model.PartitionBound{}
-					items[i].PartitionCount = 0
-					items[i].Note = reason
-				} else {
-					// preview did not plan any add DDL; never execute one that appeared later
-					items[i] = stored[i]
-				}
-			}
-		} else {
-			check[i] = fresh[i]
-		}
-	}
-	return items, planner.SnapshotHash(check) != snapshot
+	copy(items, fresh)
+	return items, planner.SnapshotHash(fresh) != snapshot
 }
 
 func (s *Service) Cancel(ctx context.Context, planID int64, operator string) (*model.Plan, error) {

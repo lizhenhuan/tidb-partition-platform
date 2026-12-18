@@ -9,16 +9,12 @@ type Config struct {
 	TimeKind      string `json:"time_kind"`
 	Enabled       bool   `json:"enabled"`
 	MaxDropPerRun int    `json:"max_drop_per_run"`
-	// PrecreateInterval: ''(关闭) / auto / day / week / month
-	PrecreateInterval string `json:"precreate_interval"`
-	// PrecreateAhead: 需要提前预建的分区个数（按粒度计），0 表示关闭
-	PrecreateAhead int    `json:"precreate_ahead"`
-	Remark         string `json:"remark"`
-	Version        int    `json:"version"`
-	CreatedBy      string `json:"created_by"`
-	CreatedAt      string `json:"created_at"`
-	UpdatedBy      string `json:"updated_by"`
-	UpdatedAt      string `json:"updated_at"`
+	Remark        string `json:"remark"`
+	Version       int    `json:"version"`
+	CreatedBy     string `json:"created_by"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedBy     string `json:"updated_by"`
+	UpdatedAt     string `json:"updated_at"`
 }
 
 type PartitionBound struct {
@@ -71,6 +67,7 @@ type Plan struct {
 
 type ExecutionLog struct {
 	ID                 int64  `json:"id"`
+	PlanType           string `json:"plan_type"`
 	PlanID             int64  `json:"plan_id"`
 	ItemID             int64  `json:"item_id"`
 	TriggerType        string `json:"trigger_type"`
@@ -120,4 +117,46 @@ type Overview struct {
 	LastPlan     *Plan          `json:"last_plan"`
 	RecentPlans  []Plan         `json:"recent_plans"`
 	RecentLogs   []ExecutionLog `json:"recent_logs"`
+}
+
+type PrecreatePartitionBound struct {
+	Name  string `json:"name"`
+	Lower string `json:"lower_bound"`
+	Upper string `json:"upper_bound"`
+}
+
+type PrecreateItem struct {
+	ID                int64                     `json:"id"`
+	PlanID            int64                     `json:"plan_id"`
+	TableSchema       string                    `json:"table_schema"`
+	TableName         string                    `json:"table_name"`
+	PartitionMethod   string                    `json:"partition_method"`
+	TimeKind          string                    `json:"time_kind"`
+	PartitionInterval string                    `json:"partition_interval"`
+	TargetDate        string                    `json:"target_date"`
+	BaseUpperBound    string                    `json:"base_upper_bound"`
+	PartitionCount    int                       `json:"partition_count"`
+	Partitions        []PrecreatePartitionBound `json:"partitions"`
+	SQLText           string                    `json:"sql_text"`
+	Status            string                    `json:"status"`
+	Note              string                    `json:"note"`
+	Error             string                    `json:"error"`
+	DurationMs        int64                     `json:"duration_ms"`
+}
+
+type PrecreatePlan struct {
+	ID              int64           `json:"id"`
+	PlanNo          string          `json:"plan_no"`
+	TriggerType     string          `json:"trigger_type"`
+	Status          string          `json:"status"`
+	TargetDate      string          `json:"target_date"`
+	SelectedSchemas []string        `json:"selected_schemas"`
+	SnapshotHash    string          `json:"snapshot_hash"`
+	Operator        string          `json:"operator"`
+	ConfirmedBy     string          `json:"confirmed_by"`
+	CreatedAt       string          `json:"created_at"`
+	ConfirmedAt     string          `json:"confirmed_at"`
+	FinishedAt      string          `json:"finished_at"`
+	Error           string          `json:"error"`
+	Items           []PrecreateItem `json:"items,omitempty"`
 }

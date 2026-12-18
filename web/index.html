@@ -10,7 +10,7 @@
   <div id="login-view" class="login-wrap hidden">
     <div class="login-card">
       <div class="brand-lg">{{APP_NAME}}</div>
-      <p class="muted login-sub">历史分区自动清理 · 人工确认执行 · 全链路 SQL 日志</p>
+      <p class="muted login-sub">历史分区自动清理 · 分区预创建 · 人工确认执行 · 全链路 SQL 日志</p>
       <form id="login-form">
         <label class="field">用户名
           <input id="login-username" autocomplete="username" value="admin" placeholder="请输入用户名" />
@@ -34,6 +34,7 @@
         <button data-view="overview" class="nav-item">总览</button>
         <button data-view="configs" class="nav-item">配置管理</button>
         <button data-view="plans" class="nav-item">清理计划</button>
+        <button data-view="precreate" class="nav-item">预创建分区</button>
         <button data-view="logs" class="nav-item">执行日志</button>
         <button data-view="schedule" class="nav-item">定时任务</button>
       </nav>

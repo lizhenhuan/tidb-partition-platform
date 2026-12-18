@@ -141,7 +141,7 @@ tbody tr:last-child td { border-bottom: none; }
 .badge-partial { background: #ffedd5; color: #c2410c; }
 .badge-failed { background: #fee2e2; color: #b91c1c; }
 .badge-expired { background: #ede9fe; color: #6d28d9; }
-.badge-cancelled { background: #f1f5f9; color: #475569; }
+.badge-cancelled, .badge-canceled { background: #f1f5f9; color: #475569; }
 .badge-pending { background: #e0e7ff; color: #3730a3; }
 .badge-noop { background: #f1f5f9; color: #64748b; }
 .badge-skipped { background: #f1f5f9; color: #64748b; }
@@ -234,3 +234,15 @@ tbody tr:last-child td { border-bottom: none; }
   .topbar { padding: 14px 16px; }
   .field-row { grid-template-columns: 1fr; }
 }
+
+/* precreate schema table list */
+.pc-schema-row { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 3px 0; }
+.pc-expand-btn { width: 22px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--border); background: #fff; border-radius: 6px; color: var(--muted); cursor: pointer; line-height: 1; }
+.pc-expand-btn:hover { border-color: var(--primary); color: var(--primary); }
+.pc-schema-name { cursor: pointer; font-weight: 600; }
+.pc-schema-name:hover { color: var(--primary); }
+.pc-schema-tables { margin: 0 0 10px 52px; padding: 4px 0 4px 12px; border-left: 2px solid var(--border); }
+.pc-schema-table { font-size: 12px; line-height: 1.9; }
+.pc-rule { color: var(--muted); }
+.pc-rule-non-time { color: var(--warn); }
+.pc-hidden { display: none; }

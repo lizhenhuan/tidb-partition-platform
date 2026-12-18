@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS partition_admin.execution_log (
   id BIGINT PRIMARY KEY AUTO_INCREMENT,
   plan_id BIGINT NOT NULL,
   item_id BIGINT NOT NULL DEFAULT 0,
+  plan_type VARCHAR(16) NOT NULL DEFAULT 'drop',
   trigger_type VARCHAR(16) NOT NULL DEFAULT 'manual',
   table_schema VARCHAR(64) NOT NULL DEFAULT '',
   table_name VARCHAR(64) NOT NULL DEFAULT '',
@@ -80,7 +81,48 @@ CREATE TABLE IF NOT EXISTS partition_admin.execution_log (
   duration_ms BIGINT NOT NULL DEFAULT 0,
   created_at DATETIME NOT NULL,
   KEY idx_plan_id (plan_id),
-  KEY idx_created_at (created_at)
+  KEY idx_created_at (created_at),
+  KEY idx_plan_type_plan (plan_type, plan_id)
+);
+
+
+CREATE TABLE IF NOT EXISTS partition_admin.partition_precreate_plan (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  plan_no VARCHAR(64) NOT NULL,
+  trigger_type VARCHAR(16) NOT NULL DEFAULT 'manual',
+  status VARCHAR(24) NOT NULL DEFAULT 'pending_confirm',
+  target_date DATE NOT NULL,
+  selected_schemas_json LONGTEXT,
+  snapshot_hash VARCHAR(64) NOT NULL DEFAULT '',
+  operator VARCHAR(64) NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL,
+  confirmed_by VARCHAR(64) NOT NULL DEFAULT '',
+  confirmed_at DATETIME NULL,
+  finished_at DATETIME NULL,
+  error TEXT,
+  UNIQUE KEY uk_plan_no (plan_no),
+  KEY idx_created_at (created_at),
+  KEY idx_status (status)
+);
+
+CREATE TABLE IF NOT EXISTS partition_admin.partition_precreate_item (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  plan_id BIGINT NOT NULL,
+  table_schema VARCHAR(64) NOT NULL,
+  table_name VARCHAR(64) NOT NULL,
+  partition_method VARCHAR(32) NOT NULL DEFAULT '',
+  time_kind VARCHAR(32) NOT NULL DEFAULT '',
+  partition_interval VARCHAR(16) NOT NULL DEFAULT '',
+  target_date DATE NOT NULL,
+  base_upper_bound VARCHAR(64) NOT NULL DEFAULT '',
+  partition_count INT NOT NULL DEFAULT 0,
+  partitions_json LONGTEXT,
+  sql_text TEXT,
+  status VARCHAR(24) NOT NULL DEFAULT 'pending',
+  note VARCHAR(512) NOT NULL DEFAULT '',
+  error TEXT,
+  duration_ms BIGINT NOT NULL DEFAULT 0,
+  KEY idx_plan_id (plan_id)
 );
 
 CREATE TABLE IF NOT EXISTS partition_admin.audit_log (

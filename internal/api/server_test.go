@@ -120,6 +120,18 @@ func TestRoutesEnforceRBACBeforeHandlers(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, requestWithCookie(http.MethodPost, "/api/precreate/plans/preview", testToken(t, "viewer")))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer previewing precreate plan must be forbidden: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, requestWithCookie(http.MethodPost, "/api/precreate/plans/1/confirm", testToken(t, "viewer")))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer confirming precreate plan must be forbidden: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous overview must be unauthorized: %d", rec.Code)
@@ -210,7 +222,7 @@ func TestHasNonASCIIAndIdentRe(t *testing.T) {
 func TestValidateConfigReqRejectsInvalidRequests(t *testing.T) {
 	s := testServer(t)
 	valid := func() configRequest {
-		return configRequest{TableSchema: "db", TableName: "t", PartitionRetentionDays: 30, TimeKind: "auto", MaxDropPerRun: 100, PrecreateInterval: "day", PrecreateAhead: 2}
+		return configRequest{TableSchema: "db", TableName: "t", PartitionRetentionDays: 30, TimeKind: "auto", MaxDropPerRun: 100}
 	}
 	cases := []struct {
 		name string
@@ -224,10 +236,6 @@ func TestValidateConfigReqRejectsInvalidRequests(t *testing.T) {
 		{name: "bad time kind", edit: func(r *configRequest) { r.TimeKind = "iso" }, want: "不支持的 time_kind"},
 		{name: "bad max drop", edit: func(r *configRequest) { r.MaxDropPerRun = -1 }, want: "单次最大删除分区数"},
 		{name: "max drop too high", edit: func(r *configRequest) { r.MaxDropPerRun = 10001 }, want: "单次最大删除分区数"},
-		{name: "bad precreate interval", edit: func(r *configRequest) { r.PrecreateInterval = "hour" }, want: "不支持的预建粒度"},
-		{name: "precreate ahead negative", edit: func(r *configRequest) { r.PrecreateAhead = -1 }, want: "提前预建分区数"},
-		{name: "precreate ahead too high", edit: func(r *configRequest) { r.PrecreateAhead = 367 }, want: "提前预建分区数"},
-		{name: "interval without ahead", edit: func(r *configRequest) { r.PrecreateAhead = 0 }, want: "提前预建分区数必须大于 0"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

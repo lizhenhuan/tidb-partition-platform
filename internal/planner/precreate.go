@@ -1,6 +1,8 @@
 package planner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"sort"
@@ -16,30 +18,10 @@ const (
 	ActionDrop = "drop"
 	ActionAdd  = "add"
 
-	// MaxPrecreatePerRun caps how many partitions a single plan item may create,
-	// protecting against huge DDLs when a table's last boundary is far in the past.
-	MaxPrecreatePerRun = 400
+	TargetDateLayout = "2006-01-02"
 )
 
-var validIntervals = map[string]bool{"auto": true, "day": true, "week": true, "month": true}
-
-// ValidInterval reports whether v is an accepted precreate_interval value ("" means disabled).
-func ValidInterval(v string) bool { return v == "" || validIntervals[v] }
-
-// PrecreateEnabled reports whether the config asks for future partitions to be pre-created.
-func PrecreateEnabled(cfg model.Config) bool {
-	return cfg.PrecreateInterval != "" && cfg.PrecreateAhead > 0
-}
-
-// PlanItem dispatches to the drop or add planner according to action.
-func PlanItem(action string, cfg model.Config, meta *tidbmeta.TableMeta, now time.Time, loc *time.Location) model.Item {
-	if action == ActionAdd {
-		return PlanPrecreate(cfg, meta, now, loc)
-	}
-	it := PlanTable(cfg, meta, now, loc)
-	it.Action = ActionDrop
-	return it
-}
+var validPrecreateIntervals = map[string]bool{"day": true, "week": true, "month": true, "year": true}
 
 type rangeBound struct {
 	part  tidbmeta.PartitionMeta
@@ -48,42 +30,39 @@ type rangeBound struct {
 	isMax bool
 }
 
-// PlanPrecreate makes sure the table has partitions covering at least
-// now + PrecreateAhead intervals. New boundaries continue from the last
-// non-MAXVALUE boundary with the configured (or inferred) interval.
-//   - no MAXVALUE partition: ALTER TABLE ... ADD PARTITION (...)
-//   - empty MAXVALUE partition: ALTER TABLE ... REORGANIZE PARTITION pmax INTO (..., pmax)
-//   - MAXVALUE partition holding rows: skipped, must be handled manually (would rewrite data)
-func PlanPrecreate(cfg model.Config, meta *tidbmeta.TableMeta, now time.Time, loc *time.Location) model.Item {
-	return PlanPrecreateUntil(cfg, meta, now, loc)
+// PrecreateRequest describes one table's precreate planning input.
+// TargetDate must be the target day's 00:00:00 in the app timezone.
+type PrecreateRequest struct {
+	TableSchema string
+	TableName   string
+	TargetDate  time.Time
+	TimeKind    string // empty or auto -> infer from metadata
+	Interval    string // empty or auto -> infer from existing boundaries
 }
 
-// PlanPrecreateUntil plans partitions so that they cover base + PrecreateAhead intervals.
-// The base time is persisted in item.CutoffTime at preview (truncated to seconds so it
-// round-trips through the DATETIME column); Confirm reuses it, so crossing midnight or a
-// month boundary between preview and confirm does not change the plan.
-func PlanPrecreateUntil(cfg model.Config, meta *tidbmeta.TableMeta, base time.Time, loc *time.Location) model.Item {
-	item := model.Item{
-		Action:        ActionAdd,
-		TableSchema:   cfg.TableSchema,
-		TableName:     cfg.TableName,
-		RetentionDays: cfg.RetentionDays,
-		Partitions:    []model.PartitionBound{},
-		Status:        "skipped",
+// PlanPrecreateTable plans missing partitions for one time-partitioned table so that
+// its coverage includes TargetDate's whole day. Partition count is driven purely by
+// the time span from the last bounded partition to the target date (no hard cap).
+// Item status is one of: pending, noop, skipped.
+func PlanPrecreateTable(meta *tidbmeta.TableMeta, req PrecreateRequest, loc *time.Location) model.PrecreateItem {
+	target := req.TargetDate.In(loc)
+	target = time.Date(target.Year(), target.Month(), target.Day(), 0, 0, 0, 0, loc)
+	item := model.PrecreateItem{
+		TableSchema:     req.TableSchema,
+		TableName:       req.TableName,
+		TargetDate:      target.Format(TargetDateLayout),
+		Partitions:      []model.PrecreatePartitionBound{},
+		Status:          "skipped",
+		PartitionMethod: strings.ToUpper(strings.TrimSpace(meta.Method)),
 	}
-	base = base.In(loc).Truncate(time.Second)
-	item.CutoffTime = base.Format(DisplayLayout)
-	skip := func(format string, a ...any) model.Item {
-		item.Note = "预建分区：" + fmt.Sprintf(format, a...)
-		item.Partitions = []model.PartitionBound{}
+	skip := func(format string, a ...any) model.PrecreateItem {
+		item.Note = "预创建分区：" + fmt.Sprintf(format, a...)
+		item.Partitions = []model.PrecreatePartitionBound{}
 		item.PartitionCount = 0
 		item.SQLText = ""
 		return item
 	}
-	if !PrecreateEnabled(cfg) {
-		return skip("未开启")
-	}
-	if !meta.Exists {
+	if meta == nil || !meta.Exists {
 		return skip("表不存在")
 	}
 	if !meta.Partitioned || len(meta.Partitions) == 0 {
@@ -97,20 +76,18 @@ func PlanPrecreateUntil(cfg model.Config, meta *tidbmeta.TableMeta, base time.Ti
 	copy(parts, meta.Partitions)
 	sort.SliceStable(parts, func(i, j int) bool { return parts[i].Ordinal < parts[j].Ordinal })
 
-	kind := strings.ToLower(strings.TrimSpace(cfg.TimeKind))
-	if kind == "" {
-		kind = "auto"
-	}
-	if !validKinds[kind] {
-		return skip("无效的 time_kind: %s", cfg.TimeKind)
-	}
-	if kind == "auto" {
+	kind := strings.ToLower(strings.TrimSpace(req.TimeKind))
+	if kind == "" || kind == "auto" {
 		k, err := inferKind(normalizeExpr(meta.Expression), meta)
 		if err != nil {
 			return skip("%v", err)
 		}
 		kind = k
 	}
+	if !validKinds[kind] {
+		return skip("无效的 time_kind: %s", req.TimeKind)
+	}
+	item.TimeKind = kind
 
 	var bounds []rangeBound
 	var maxPart *tidbmeta.PartitionMeta
@@ -142,23 +119,25 @@ func PlanPrecreateUntil(cfg model.Config, meta *tidbmeta.TableMeta, base time.Ti
 		return skip("没有可参照的分区边界")
 	}
 
-	interval := strings.ToLower(strings.TrimSpace(cfg.PrecreateInterval))
-	if interval == "auto" {
+	interval := strings.ToLower(strings.TrimSpace(req.Interval))
+	if interval == "" || interval == "auto" {
 		iv, err := inferInterval(bounds)
 		if err != nil {
 			return skip("%v", err)
 		}
 		interval = iv
 	}
-	if interval != "day" && interval != "week" && interval != "month" {
-		return skip("无效的预建粒度 %s", cfg.PrecreateInterval)
+	if !validPrecreateIntervals[interval] {
+		return skip("无效的分区粒度 %s", req.Interval)
 	}
+	item.PartitionInterval = interval
 
 	last := bounds[len(bounds)-1]
-	horizon := stepN(base, interval, cfg.PrecreateAhead)
+	item.BaseUpperBound = last.upper.Format(DisplayLayout)
+	horizon := target
 	if last.upper.After(horizon) {
 		item.Status = "noop"
-		item.Note = fmt.Sprintf("预建分区：已覆盖至 %s，无需新增", last.upper.Format(DisplayLayout))
+		item.Note = fmt.Sprintf("预创建分区：已覆盖至 %s，无需新增", last.upper.Format(DisplayLayout))
 		return item
 	}
 
@@ -185,18 +164,14 @@ func PlanPrecreateUntil(cfg model.Config, meta *tidbmeta.TableMeta, base time.Ti
 		existing[strings.ToLower(name)] = true
 		defs = append(defs, fmt.Sprintf("PARTITION %s VALUES LESS THAN (%s)", QuoteIdent(name), lit))
 		upperLabel := upper.Format(DisplayLayout)
-		item.Partitions = append(item.Partitions, model.PartitionBound{Name: name, Lower: lowerLabel, Upper: upperLabel})
+		item.Partitions = append(item.Partitions, model.PrecreatePartitionBound{Name: name, Lower: lowerLabel, Upper: upperLabel})
 		lower, lowerLabel = upper, upperLabel
 		if upper.After(horizon) {
 			break
 		}
-		if len(defs) >= MaxPrecreatePerRun {
-			notes = append(notes, fmt.Sprintf("待预建分区数超过单次上限 %d，本次仅创建前 %d 个，剩余分区将在后续计划中继续补齐（可多次生成计划或等待定时任务）", MaxPrecreatePerRun, MaxPrecreatePerRun))
-			break
-		}
 	}
 
-	table := QuoteIdent(cfg.TableSchema) + "." + QuoteIdent(cfg.TableName)
+	table := QuoteIdent(req.TableSchema) + "." + QuoteIdent(req.TableName)
 	if maxPart != nil {
 		if !meta.MaxValueChecked {
 			if meta.MaxValueErr != "" {
@@ -225,9 +200,67 @@ func PlanPrecreateUntil(cfg model.Config, meta *tidbmeta.TableMeta, base time.Ti
 	}
 	item.PartitionCount = len(item.Partitions)
 	item.Status = "pending"
-	notes = append([]string{fmt.Sprintf("预建分区：新增 %d 个，覆盖至 %s", item.PartitionCount, lowerLabel)}, notes...)
+	notes = append([]string{fmt.Sprintf("预创建分区：新增 %d 个，覆盖至 %s（目标日期 %s）", item.PartitionCount, lowerLabel, item.TargetDate)}, notes...)
 	item.Note = strings.Join(notes, "；")
 	return item
+}
+
+// TableRule is a display-oriented classification of one RANGE/RANGE COLUMNS table.
+type TableRule struct {
+	IsTime   bool
+	TimeKind string
+	Interval string
+	Label    string
+}
+
+// ClassifyPrecreateTable reports whether a RANGE/RANGE COLUMNS table is a time
+// partition and, when recognizable, its granularity (day/week/month/year).
+func ClassifyPrecreateTable(meta *tidbmeta.TableMeta, loc *time.Location) TableRule {
+	if meta == nil || !meta.Partitioned || len(meta.Partitions) == 0 {
+		return TableRule{Label: "非时间分区"}
+	}
+	method := strings.ToUpper(strings.TrimSpace(meta.Method))
+	if method != "RANGE" && method != "RANGE COLUMNS" {
+		return TableRule{Label: "非时间分区"}
+	}
+	kind, err := inferKind(normalizeExpr(meta.Expression), meta)
+	if err != nil {
+		return TableRule{Label: "非时间分区"}
+	}
+	parts := make([]tidbmeta.PartitionMeta, len(meta.Partitions))
+	copy(parts, meta.Partitions)
+	sort.SliceStable(parts, func(i, j int) bool { return parts[i].Ordinal < parts[j].Ordinal })
+	bounds := make([]rangeBound, 0, len(parts))
+	for _, p := range parts {
+		t, isMax, _, err := parseBound(p.Description, kind, loc)
+		if err != nil {
+			return TableRule{IsTime: true, TimeKind: kind, Label: "时间分区（无法识别粒度）"}
+		}
+		if isMax {
+			continue
+		}
+		bounds = append(bounds, rangeBound{part: p, upper: t})
+	}
+	interval, err := inferInterval(bounds)
+	if err != nil {
+		return TableRule{IsTime: true, TimeKind: kind, Label: "时间分区（无法识别粒度）"}
+	}
+	return TableRule{IsTime: true, TimeKind: kind, Interval: interval, Label: intervalLabel(interval)}
+}
+
+func intervalLabel(interval string) string {
+	switch interval {
+	case "day":
+		return "日分区"
+	case "week":
+		return "周分区"
+	case "month":
+		return "月分区"
+	case "year":
+		return "年分区"
+	default:
+		return "时间分区（无法识别粒度）"
+	}
 }
 
 func stepN(t time.Time, interval string, n int) time.Time {
@@ -236,6 +269,8 @@ func stepN(t time.Time, interval string, n int) time.Time {
 		return t.AddDate(0, 0, n)
 	case "week":
 		return t.AddDate(0, 0, 7*n)
+	case "year":
+		return t.AddDate(0, 12*n, 0)
 	default:
 		return t.AddDate(0, n, 0)
 	}
@@ -243,7 +278,7 @@ func stepN(t time.Time, interval string, n int) time.Time {
 
 func inferInterval(bounds []rangeBound) (string, error) {
 	if len(bounds) < 2 {
-		return "", fmt.Errorf("分区数不足 2 个，无法自动识别分区粒度，请指定预建粒度")
+		return "", fmt.Errorf("分区数不足 2 个，无法自动识别分区粒度")
 	}
 	a, b := bounds[len(bounds)-2].upper, bounds[len(bounds)-1].upper
 	switch {
@@ -253,8 +288,10 @@ func inferInterval(bounds []rangeBound) (string, error) {
 		return "week", nil
 	case a.AddDate(0, 1, 0).Equal(b):
 		return "month", nil
+	case a.AddDate(0, 12, 0).Equal(b):
+		return "year", nil
 	}
-	return "", fmt.Errorf("无法从最后两个分区边界（%s、%s）识别分区粒度，请指定预建粒度", a.Format(DisplayLayout), b.Format(DisplayLayout))
+	return "", fmt.Errorf("无法从最后两个分区边界（%s、%s）识别分区粒度（支持日/周/月/年）", a.Format(DisplayLayout), b.Format(DisplayLayout))
 }
 
 // formatBound renders a boundary literal in the same style as the existing ones.
@@ -292,29 +329,42 @@ func toDays(t time.Time) int {
 	return int(d.Unix()/86400) + 719528
 }
 
-var nameRe = regexp.MustCompile(`^(.*?)(\d{6}|\d{8})$`)
+var nameRe = regexp.MustCompile(`^(.*?)(\d{8}|\d{6}|\d{4})$`)
 
 // partitionNamer reproduces the naming convention of the last existing partition,
-// e.g. p20260501 for the range [2026-05-01, 2026-05-02) or p202605 for a month.
+// e.g. p20260501 for the range [2026-05-01, 2026-05-02), p202605 for a month, p2027 for a year.
 type partitionNamer struct {
 	prefix  string
 	layout  string
 	byUpper bool
 }
 
-func newPartitionNamer(bounds []rangeBound, interval string) partitionNamer {
-	def := partitionNamer{prefix: "p", layout: "20060102"}
-	if interval == "month" {
-		def.layout = "200601"
+func defaultLayoutForInterval(interval string) string {
+	switch interval {
+	case "month":
+		return "200601"
+	case "year":
+		return "2006"
+	default:
+		return "20060102"
 	}
+}
+
+func newPartitionNamer(bounds []rangeBound, interval string) partitionNamer {
+	def := partitionNamer{prefix: "p", layout: defaultLayoutForInterval(interval)}
 	last := bounds[len(bounds)-1]
 	m := nameRe.FindStringSubmatch(last.part.Name)
 	if m == nil {
 		return def
 	}
-	layout := "20060102"
-	if len(m[2]) == 6 {
+	layout := defaultLayoutForInterval(interval)
+	switch len(m[2]) {
+	case 4:
+		layout = "2006"
+	case 6:
 		layout = "200601"
+	case 8:
+		layout = "20060102"
 	}
 	if len(bounds) >= 2 && bounds[len(bounds)-2].upper.Format(layout) == m[2] {
 		return partitionNamer{prefix: m[1], layout: layout}
@@ -334,4 +384,24 @@ func (n partitionNamer) name(lower, upper time.Time) string {
 		return n.prefix + upper.Format(n.layout)
 	}
 	return n.prefix + lower.Format(n.layout)
+}
+
+// PrecreateSnapshotHash hashes the whole precreate plan content to detect metadata or
+// table-set changes between preview and confirm.
+func PrecreateSnapshotHash(items []model.PrecreateItem) string {
+	parts := make([]string, 0, len(items))
+	for _, it := range items {
+		names := make([]string, 0, len(it.Partitions))
+		for _, p := range it.Partitions {
+			names = append(names, p.Name+"["+p.Lower+"|"+p.Upper+"]")
+		}
+		parts = append(parts, strings.Join([]string{
+			"precreate", it.TableSchema + "." + it.TableName, it.PartitionMethod,
+			it.TimeKind, it.PartitionInterval, it.TargetDate, it.BaseUpperBound,
+			it.Status, strconv.Itoa(it.PartitionCount), strings.Join(names, ","), it.SQLText,
+		}, ":"))
+	}
+	sort.Strings(parts)
+	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
+	return hex.EncodeToString(sum[:])
 }
