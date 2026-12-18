@@ -339,3 +339,48 @@ func TestClassifyPrecreateTableRules(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyPrecreateTableEdgeCases(t *testing.T) {
+	l := loc(t)
+	cases := []struct {
+		name     string
+		meta     *tidbmeta.TableMeta
+		wantTime bool
+		wantKind string
+		wantIv   string
+		wantLbl  string
+	}{
+		{name: "nil meta", meta: nil, wantLbl: "非时间分区"},
+		{name: "unpartitioned", meta: &tidbmeta.TableMeta{Exists: true}, wantLbl: "非时间分区"},
+		{name: "list method", meta: colMeta("LIST", "`c`", "c", "datetime", pm("p1", "'2026-12-18'")), wantLbl: "非时间分区"},
+		{
+			name:     "bad time boundary",
+			meta:     colMeta("RANGE COLUMNS", "`c`", "c", "datetime", pm("p1", "'bad'")),
+			wantTime: true, wantKind: "datetime", wantLbl: "时间分区（无法识别粒度）",
+		},
+		{
+			name:     "unrecognized granularity gap",
+			meta:     colMeta("RANGE COLUMNS", "`c`", "c", "datetime", pm("p1", "'2026-12-17'"), pm("p2", "'2026-12-20'")),
+			wantTime: true, wantKind: "datetime", wantLbl: "时间分区（无法识别粒度）",
+		},
+		{
+			name:     "only maxvalue",
+			meta:     colMeta("RANGE COLUMNS", "`c`", "c", "datetime", pm("pmax", "MAXVALUE")),
+			wantTime: true, wantKind: "datetime", wantLbl: "时间分区（无法识别粒度）",
+		},
+		{
+			name: "yyyymmdd integer day",
+			meta: colMeta("RANGE", "`d`", "d", "int",
+				pm("p20261217", "20261217"), pm("p20261218", "20261218")),
+			wantTime: true, wantKind: "yyyymmdd", wantIv: "day", wantLbl: "日分区",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifyPrecreateTable(tc.meta, l)
+			if got.IsTime != tc.wantTime || got.TimeKind != tc.wantKind || got.Interval != tc.wantIv || got.Label != tc.wantLbl {
+				t.Fatalf("got %+v, want time=%v kind=%s iv=%s label=%s", got, tc.wantTime, tc.wantKind, tc.wantIv, tc.wantLbl)
+			}
+		})
+	}
+}
