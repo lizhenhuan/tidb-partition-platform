@@ -175,7 +175,7 @@ func inferKind(expr string, meta *tidbmeta.TableMeta) (string, error) {
 		return "epoch_seconds", nil
 	}
 	if strings.ContainsAny(expr, "()") {
-		return "", fmt.Errorf("无法自动识别分区表达式 %s 的时间语义，请在配置中指定 time_kind", meta.Expression)
+		return "", fmt.Errorf("无法自动识别分区表达式 %s 的时间语义", meta.Expression)
 	}
 	col, ok := meta.Columns[expr]
 	if !ok {
@@ -191,7 +191,7 @@ func inferKind(expr string, meta *tidbmeta.TableMeta) (string, error) {
 				continue
 			}
 			if _, err := strconv.ParseInt(raw, 10, 64); err != nil {
-				return "", fmt.Errorf("无法自动识别整型分区边界 %s，请指定 time_kind", p.Description)
+				return "", fmt.Errorf("无法自动识别整型分区边界 %s", p.Description)
 			}
 			switch {
 			case len(raw) == 13:

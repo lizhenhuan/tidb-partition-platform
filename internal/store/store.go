@@ -51,6 +51,13 @@ var upgradeColumns = []struct{ table, column, def string }{
 	{"partition_retention_config", "precreate_interval", "VARCHAR(16) NOT NULL DEFAULT ''"},
 	{"partition_retention_config", "precreate_ahead", "INT NOT NULL DEFAULT 0"},
 	{"partition_drop_item", "action", "VARCHAR(16) NOT NULL DEFAULT 'drop'"},
+	{"execution_log", "plan_type", "VARCHAR(16) NOT NULL DEFAULT 'drop'"},
+}
+
+type upgradeIndex struct{ table, name, ddl string }
+
+var upgradeIndexes = []upgradeIndex{
+	{"execution_log", "idx_plan_type_plan", "ALTER TABLE partition_admin.execution_log ADD KEY idx_plan_type_plan (plan_type, plan_id)"},
 }
 
 func (s *Store) EnsureSchema(ctx context.Context) error {
@@ -83,6 +90,20 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 				continue // 多副本同时启动时可能已被其他实例补上
 			}
 			return fmt.Errorf("升级控制面表结构失败（%s: %w）。请确认平台账号对 partition_admin 有 ALTER 权限，或由 DBA 手工执行 migrations/upgrade_v1.0.0_to_v1.1.0.sql 后重启", q, err)
+		}
+	}
+	for _, idx := range upgradeIndexes {
+		var n int
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = 'partition_admin' AND table_name = ? AND index_name = ?`,
+			idx.table, idx.name).Scan(&n); err != nil {
+			return fmt.Errorf("check index %s.%s: %w", idx.table, idx.name, err)
+		}
+		if n > 0 {
+			continue
+		}
+		if _, err := s.DB.ExecContext(ctx, idx.ddl); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate key name") {
+			return fmt.Errorf("升级控制面索引失败（%s: %w）。请确认平台账号对 partition_admin 有 ALTER 权限，或由 DBA 手工执行 migrations/upgrade_v1.1.0_to_v1.2.0.sql 后重启", idx.ddl, err)
 		}
 	}
 	return nil
@@ -155,14 +176,14 @@ func (s *Store) ListUsers(ctx context.Context) ([]model.User, error) {
 
 // ---------- Config ----------
 
-const configCols = `id, cluster_id, table_schema, table_name, partition_retention_days, time_kind, enabled, max_drop_per_run, precreate_interval, precreate_ahead, remark, version, created_by, created_at, updated_by, updated_at`
+const configCols = `id, cluster_id, table_schema, table_name, partition_retention_days, time_kind, enabled, max_drop_per_run, remark, version, created_by, created_at, updated_by, updated_at`
 
 func scanConfig(sc interface{ Scan(...any) error }) (*model.Config, error) {
 	c := &model.Config{}
 	var enabled int
 	var created, updated time.Time
 	if err := sc.Scan(&c.ID, &c.ClusterID, &c.TableSchema, &c.TableName, &c.RetentionDays, &c.TimeKind,
-		&enabled, &c.MaxDropPerRun, &c.PrecreateInterval, &c.PrecreateAhead, &c.Remark, &c.Version, &c.CreatedBy, &created, &c.UpdatedBy, &updated); err != nil {
+		&enabled, &c.MaxDropPerRun, &c.Remark, &c.Version, &c.CreatedBy, &created, &c.UpdatedBy, &updated); err != nil {
 		return nil, err
 	}
 	c.Enabled = enabled == 1
@@ -242,9 +263,9 @@ func (s *Store) CreateConfig(ctx context.Context, c *model.Config) error {
 	}
 	res, err := s.DB.ExecContext(ctx,
 		`INSERT INTO partition_admin.partition_retention_config
-		 (cluster_id, table_schema, table_name, partition_retention_days, time_kind, enabled, max_drop_per_run, precreate_interval, precreate_ahead, remark, version, created_by, created_at, updated_by, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.ClusterID, c.TableSchema, c.TableName, c.RetentionDays, c.TimeKind, enabled, c.MaxDropPerRun, c.PrecreateInterval, c.PrecreateAhead, c.Remark,
+		 (cluster_id, table_schema, table_name, partition_retention_days, time_kind, enabled, max_drop_per_run, remark, version, created_by, created_at, updated_by, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ClusterID, c.TableSchema, c.TableName, c.RetentionDays, c.TimeKind, enabled, c.MaxDropPerRun, c.Remark,
 		c.Version, c.CreatedBy, now, c.UpdatedBy, now)
 	if err != nil {
 		return err
@@ -261,10 +282,10 @@ func (s *Store) UpdateConfig(ctx context.Context, c *model.Config) error {
 	}
 	res, err := s.DB.ExecContext(ctx,
 		`UPDATE partition_admin.partition_retention_config
-		 SET table_schema = ?, table_name = ?, partition_retention_days = ?, time_kind = ?, enabled = ?, max_drop_per_run = ?, precreate_interval = ?, precreate_ahead = ?, remark = ?,
+		 SET table_schema = ?, table_name = ?, partition_retention_days = ?, time_kind = ?, enabled = ?, max_drop_per_run = ?, remark = ?,
 		     version = version + 1, updated_by = ?, updated_at = ?
 		 WHERE id = ?`,
-		c.TableSchema, c.TableName, c.RetentionDays, c.TimeKind, enabled, c.MaxDropPerRun, c.PrecreateInterval, c.PrecreateAhead, c.Remark, c.UpdatedBy, now, c.ID)
+		c.TableSchema, c.TableName, c.RetentionDays, c.TimeKind, enabled, c.MaxDropPerRun, c.Remark, c.UpdatedBy, now, c.ID)
 	if err != nil {
 		return err
 	}
@@ -494,11 +515,14 @@ func (s *Store) UpdateItemSkipped(ctx context.Context, itemID int64, note string
 func (s *Store) AddExecutionLog(ctx context.Context, l *model.ExecutionLog) error {
 	now := s.Now()
 	l.CreatedAt = s.Format(now)
+	if l.PlanType == "" {
+		l.PlanType = "drop"
+	}
 	res, err := s.DB.ExecContext(ctx,
 		`INSERT INTO partition_admin.execution_log
-		 (plan_id, item_id, trigger_type, table_schema, table_name, sql_text, status, affected_partitions, error, duration_ms, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		l.PlanID, l.ItemID, l.TriggerType, l.TableSchema, l.TableName, l.SQLText, l.Status, l.AffectedPartitions, l.Error, l.DurationMs, now)
+		 (plan_id, item_id, plan_type, trigger_type, table_schema, table_name, sql_text, status, affected_partitions, error, duration_ms, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		l.PlanID, l.ItemID, l.PlanType, l.TriggerType, l.TableSchema, l.TableName, l.SQLText, l.Status, l.AffectedPartitions, l.Error, l.DurationMs, now)
 	if err != nil {
 		return err
 	}
@@ -506,11 +530,13 @@ func (s *Store) AddExecutionLog(ctx context.Context, l *model.ExecutionLog) erro
 	return nil
 }
 
+const logCols = `id, plan_id, item_id, COALESCE(plan_type,'drop'), trigger_type, table_schema, table_name, COALESCE(sql_text,''), status,
+		        affected_partitions, COALESCE(error,''), duration_ms, created_at`
+
 func (s *Store) ListPlanLogs(ctx context.Context, planID int64) ([]model.ExecutionLog, error) {
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, plan_id, item_id, trigger_type, table_schema, table_name, COALESCE(sql_text,''), status,
-		        affected_partitions, COALESCE(error,''), duration_ms, created_at
-		 FROM partition_admin.execution_log WHERE plan_id = ? ORDER BY id`, planID)
+		`SELECT `+logCols+`
+		 FROM partition_admin.execution_log WHERE plan_type = 'drop' AND plan_id = ? ORDER BY id`, planID)
 	if err != nil {
 		return nil, err
 	}
@@ -518,14 +544,30 @@ func (s *Store) ListPlanLogs(ctx context.Context, planID int64) ([]model.Executi
 	return scanLogs(rows)
 }
 
-func (s *Store) ListLogs(ctx context.Context, limit int) ([]model.ExecutionLog, error) {
+func (s *Store) ListPrecreatePlanLogs(ctx context.Context, planID int64) ([]model.ExecutionLog, error) {
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT `+logCols+`
+		 FROM partition_admin.execution_log WHERE plan_type = 'precreate' AND plan_id = ? ORDER BY id`, planID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanLogs(rows)
+}
+
+func (s *Store) ListLogs(ctx context.Context, limit int, planType string) ([]model.ExecutionLog, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, plan_id, item_id, trigger_type, table_schema, table_name, COALESCE(sql_text,''), status,
-		        affected_partitions, COALESCE(error,''), duration_ms, created_at
-		 FROM partition_admin.execution_log ORDER BY id DESC LIMIT ?`, limit)
+	q := `SELECT ` + logCols + ` FROM partition_admin.execution_log`
+	args := []any{}
+	if planType != "" {
+		q += ` WHERE plan_type = ?`
+		args = append(args, planType)
+	}
+	q += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.DB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -538,7 +580,7 @@ func scanLogs(rows *sql.Rows) ([]model.ExecutionLog, error) {
 	for rows.Next() {
 		l := model.ExecutionLog{}
 		var created time.Time
-		if err := rows.Scan(&l.ID, &l.PlanID, &l.ItemID, &l.TriggerType, &l.TableSchema, &l.TableName, &l.SQLText,
+		if err := rows.Scan(&l.ID, &l.PlanID, &l.ItemID, &l.PlanType, &l.TriggerType, &l.TableSchema, &l.TableName, &l.SQLText,
 			&l.Status, &l.AffectedPartitions, &l.Error, &l.DurationMs, &created); err != nil {
 			return nil, err
 		}
@@ -575,6 +617,184 @@ func (s *Store) ListAudits(ctx context.Context, limit int) ([]model.AuditLog, er
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// ---------- Precreate Plan ----------
+
+func (s *Store) CreatePrecreatePlan(ctx context.Context, p *model.PrecreatePlan) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := s.Now()
+	p.CreatedAt = s.Format(now)
+	p.ConfirmedAt = ""
+	p.FinishedAt = ""
+	schemasJSON, _ := json.Marshal(p.SelectedSchemas)
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO partition_admin.partition_precreate_plan
+		 (plan_no, trigger_type, status, target_date, selected_schemas_json, snapshot_hash, operator, created_at, error)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.PlanNo, p.TriggerType, p.Status, p.TargetDate, string(schemasJSON), p.SnapshotHash, p.Operator, now, p.Error)
+	if err != nil {
+		return err
+	}
+	p.ID, err = res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	for i := range p.Items {
+		it := &p.Items[i]
+		it.PlanID = p.ID
+		pj, _ := json.Marshal(it.Partitions)
+		ires, err := tx.ExecContext(ctx,
+			`INSERT INTO partition_admin.partition_precreate_item
+			 (plan_id, table_schema, table_name, partition_method, time_kind, partition_interval, target_date, base_upper_bound,
+			  partition_count, partitions_json, sql_text, status, note, error, duration_ms)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.ID, it.TableSchema, it.TableName, it.PartitionMethod, it.TimeKind, it.PartitionInterval, it.TargetDate, it.BaseUpperBound,
+			it.PartitionCount, string(pj), it.SQLText, it.Status, it.Note, it.Error, it.DurationMs)
+		if err != nil {
+			return err
+		}
+		it.ID, err = ires.LastInsertId()
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+const precreatePlanCols = `id, plan_no, trigger_type, status, target_date, COALESCE(selected_schemas_json,''), snapshot_hash, operator, created_at, confirmed_by, confirmed_at, finished_at, COALESCE(error,'')`
+
+func (s *Store) scanPrecreatePlan(sc interface{ Scan(...any) error }) (*model.PrecreatePlan, error) {
+	p := &model.PrecreatePlan{}
+	var targetDate time.Time
+	var created time.Time
+	var confirmed, finished sql.NullTime
+	var schemasJSON string
+	if err := sc.Scan(&p.ID, &p.PlanNo, &p.TriggerType, &p.Status, &targetDate, &schemasJSON, &p.SnapshotHash,
+		&p.Operator, &created, &p.ConfirmedBy, &confirmed, &finished, &p.Error); err != nil {
+		return nil, err
+	}
+	p.TargetDate = targetDate.Format("2006-01-02")
+	p.SelectedSchemas = []string{}
+	if schemasJSON != "" {
+		_ = json.Unmarshal([]byte(schemasJSON), &p.SelectedSchemas)
+	}
+	p.CreatedAt = created.Format(TimeLayout)
+	p.ConfirmedAt = s.FormatNull(confirmed)
+	p.FinishedAt = s.FormatNull(finished)
+	return p, nil
+}
+
+func (s *Store) GetPrecreatePlan(ctx context.Context, id int64) (*model.PrecreatePlan, error) {
+	row := s.DB.QueryRowContext(ctx,
+		`SELECT `+precreatePlanCols+` FROM partition_admin.partition_precreate_plan WHERE id = ?`, id)
+	p, err := s.scanPrecreatePlan(row)
+	if err != nil {
+		return nil, err
+	}
+	items, err := s.listPrecreateItems(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	p.Items = items
+	return p, nil
+}
+
+func (s *Store) listPrecreateItems(ctx context.Context, planID int64) ([]model.PrecreateItem, error) {
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT id, plan_id, table_schema, table_name, partition_method, time_kind, partition_interval, target_date, base_upper_bound,
+		        partition_count, partitions_json, COALESCE(sql_text,''), status, note, COALESCE(error,''), duration_ms
+		 FROM partition_admin.partition_precreate_item WHERE plan_id = ? ORDER BY id`, planID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.PrecreateItem
+	for rows.Next() {
+		it := model.PrecreateItem{}
+		var targetDate time.Time
+		var pj sql.NullString
+		if err := rows.Scan(&it.ID, &it.PlanID, &it.TableSchema, &it.TableName, &it.PartitionMethod, &it.TimeKind,
+			&it.PartitionInterval, &targetDate, &it.BaseUpperBound, &it.PartitionCount, &pj, &it.SQLText, &it.Status,
+			&it.Note, &it.Error, &it.DurationMs); err != nil {
+			return nil, err
+		}
+		it.TargetDate = targetDate.Format("2006-01-02")
+		it.Partitions = []model.PrecreatePartitionBound{}
+		if pj.Valid && pj.String != "" {
+			_ = json.Unmarshal([]byte(pj.String), &it.Partitions)
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListPrecreatePlans(ctx context.Context, limit int) ([]model.PrecreatePlan, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT `+precreatePlanCols+` FROM partition_admin.partition_precreate_plan ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.PrecreatePlan
+	for rows.Next() {
+		p, err := s.scanPrecreatePlan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetPrecreatePlanStatus(ctx context.Context, id int64, status, errMsg string) error {
+	_, err := s.DB.ExecContext(ctx,
+		`UPDATE partition_admin.partition_precreate_plan SET status = ?, error = ? WHERE id = ?`, status, errMsg, id)
+	return err
+}
+
+func (s *Store) SetPrecreatePlanExecuting(ctx context.Context, id int64, confirmedBy string) error {
+	now := s.Now()
+	_, err := s.DB.ExecContext(ctx,
+		`UPDATE partition_admin.partition_precreate_plan SET status = 'executing', confirmed_by = ?, confirmed_at = ?, error = '' WHERE id = ?`,
+		confirmedBy, now, id)
+	return err
+}
+
+func (s *Store) SetPrecreatePlanFinished(ctx context.Context, id int64, status, errMsg string) error {
+	now := s.Now()
+	_, err := s.DB.ExecContext(ctx,
+		`UPDATE partition_admin.partition_precreate_plan SET status = ?, finished_at = ?, error = ? WHERE id = ?`,
+		status, now, errMsg, id)
+	return err
+}
+
+func (s *Store) CancelPrecreatePlan(ctx context.Context, id int64) error {
+	now := s.Now()
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE partition_admin.partition_precreate_plan SET status = 'canceled', finished_at = ?, error = '人工取消'
+		 WHERE id = ? AND status = 'pending_confirm'`, now, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errors.New("只有待确认的预创建计划可以取消")
+	}
+	return nil
+}
+
+func (s *Store) UpdatePrecreateItemResult(ctx context.Context, itemID int64, status, errMsg string, durationMs int64) error {
+	_, err := s.DB.ExecContext(ctx,
+		`UPDATE partition_admin.partition_precreate_item SET status = ?, error = ?, duration_ms = ? WHERE id = ?`,
+		status, errMsg, durationMs, itemID)
+	return err
 }
 
 // ---------- Schedule ----------
@@ -668,7 +888,7 @@ func (s *Store) Overview(ctx context.Context) (*model.Overview, error) {
 	if len(plans) > 0 {
 		o.LastPlan = &plans[0]
 	}
-	logs, err := s.ListLogs(ctx, 5)
+	logs, err := s.ListLogs(ctx, 5, "")
 	if err != nil {
 		return nil, err
 	}

@@ -423,6 +423,14 @@ mysqldump -h 192.168.2.1 -P 4704 -u root -p --databases partition_admin > partit
 # 停止
 sudo systemctl stop partition-platform
 # 升级：替换二进制后重启（配置与数据在 TiDB，不会丢失）
+# v1.1.0 → v1.2.0 升级步骤（预创建拆分）：
+# 1) 备份控制面库
+# 2) 如使用最小权限账号（无 ALTER partition_admin 权限），先执行：
+#      mysql -h <tidb-host> -P <port> -u root -p < migrations/upgrade_v1.1.0_to_v1.2.0.sql
+#    脚本会创建 partition_precreate_plan/item、为 execution_log 增加 plan_type，并将存量含 add 项的待确认清理计划置为 expired
+# 3) 替换二进制并重启；平台启动时也会自动建新表并按需补列/索引
+# 4) 验证「预创建分区」页面可加载 schema 列表，清理配置与清理计划中不再出现预建项
+#
 # v1.0.0 → v1.1.0 升级步骤：
 # 1) 备份控制面库（见第 7 节 mysqldump 示例）
 # 2) 如使用最小权限账号（无 ALTER partition_admin 权限），先由 DBA 执行一次升级脚本：

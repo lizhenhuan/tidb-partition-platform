@@ -157,3 +157,75 @@ func Load(ctx context.Context, db *sql.DB, schema, table string) (*TableMeta, er
 	}
 	return m, nil
 }
+
+// systemSchemas are excluded from precreate schema selection.
+var systemSchemas = []string{
+	"information_schema", "mysql", "performance_schema", "metrics_schema", "inspection_schema", "partition_admin",
+}
+
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+// ListUserSchemas returns selectable business schemas, excluding TiDB system schemas
+// and the platform control schema partition_admin.
+func ListUserSchemas(ctx context.Context, db *sql.DB) ([]string, error) {
+	args := make([]any, len(systemSchemas))
+	for i, s := range systemSchemas {
+		args[i] = s
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT schema_name FROM information_schema.schemata
+		 WHERE LOWER(schema_name) NOT IN (`+placeholders(len(systemSchemas))+`)
+		 ORDER BY schema_name`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
+type RangePartitionTable struct {
+	Schema string
+	Table  string
+}
+
+// ListRangePartitionedTables lists tables whose partitions are all RANGE / RANGE COLUMNS.
+// HASH / LIST partitioned tables and non-partitioned tables are ignored.
+func ListRangePartitionedTables(ctx context.Context, db *sql.DB, schemas []string) ([]RangePartitionTable, error) {
+	if len(schemas) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(schemas))
+	for i, s := range schemas {
+		args[i] = s
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT table_schema, table_name
+		 FROM information_schema.partitions
+		 WHERE table_schema IN (`+placeholders(len(schemas))+`) AND partition_name IS NOT NULL
+		 GROUP BY table_schema, table_name
+		 HAVING SUM(CASE WHEN UPPER(TRIM(partition_method)) IN ('RANGE', 'RANGE COLUMNS') THEN 0 ELSE 1 END) = 0
+		 ORDER BY table_schema, table_name`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RangePartitionTable
+	for rows.Next() {
+		var t RangePartitionTable
+		if err := rows.Scan(&t.Schema, &t.Table); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}

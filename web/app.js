@@ -7,6 +7,15 @@ const state = {
   planDetail: null,
   planLogs: [],
   logsTab: 'exec',
+  logsType: '',
+  precreateSchemas: [],
+  precreateSelected: null,
+  precreateExpanded: {},
+  precreatePlans: [],
+  precreateSelectedPlanId: null,
+  precreatePlanDetail: null,
+  precreatePlanLogs: [],
+  precreateTargetDate: '',
 };
 
 const STATUS_LABEL = {
@@ -18,8 +27,9 @@ const STATUS_LABEL = {
   failed: '失败',
   expired: '已失效',
   cancelled: '已取消',
+  canceled: '已取消',
   pending: '待执行',
-  noop: '无需清理',
+  noop: '无需处理',
   skipped: '已跳过',
 };
 
@@ -90,10 +100,10 @@ function showApp() {
 function navigate(view) {
   state.view = view;
   document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
-  const titles = { overview: '总览', configs: '配置管理', plans: '清理计划', logs: '执行日志', schedule: '定时任务' };
+  const titles = { overview: '总览', configs: '配置管理', plans: '清理计划', precreate: '预创建分区', logs: '执行日志', schedule: '定时任务' };
   document.getElementById('page-title').textContent = titles[view] || view;
   renderTopActions(view);
-  const fn = { overview: renderOverview, configs: renderConfigs, plans: renderPlans, logs: renderLogs, schedule: renderSchedule }[view];
+  const fn = { overview: renderOverview, configs: renderConfigs, plans: renderPlans, precreate: renderPrecreate, logs: renderLogs, schedule: renderSchedule }[view];
   fn().catch(err => toast(err.message, 'error'));
 }
 
@@ -164,7 +174,10 @@ async function loadConfigs() {
 }
 
 function intervalLabel(v) {
-  return ({ auto: '自动识别', day: '日', week: '周', month: '月' })[v] || v;
+  return ({ auto: '自动识别', day: '日', week: '周', month: '月', year: '年' })[v] || v;
+}
+function planTypeLabel(t) {
+  return t === 'precreate' ? '预创建' : '清理';
 }
 
 async function renderConfigs() {
@@ -179,7 +192,6 @@ async function renderConfigs() {
       <td><b>${c.partition_retention_days}</b> 天</td>
       <td>${esc(c.time_kind)}</td>
       <td>${c.max_drop_per_run}</td>
-      <td class="nowrap">${c.precreate_interval && c.precreate_ahead ? `${esc(intervalLabel(c.precreate_interval))} · 提前 ${c.precreate_ahead} 个` : '<span class="muted">关闭</span>'}</td>
       <td>
         <label class="switch" title="${c.enabled ? '已启用' : '已停用'}">
           <input type="checkbox" ${c.enabled ? 'checked' : ''} ${op ? '' : 'disabled'} onchange="toggleConfig(${c.id})" />
@@ -193,13 +205,13 @@ async function renderConfigs() {
       </td>
     </tr>`).join('');
   box.innerHTML = `
-    <div class="banner banner-info">配置表存储于 <span class="mono">partition_admin.partition_retention_config</span>。分区过期判定：分区上界 ≤ 当前时间 − 保留天数（整个分区数据都已过期才删除），MAXVALUE 分区永不删除。开启「预建分区」后，计划中会同时生成预建未来分区的 SQL（ADD PARTITION；存在空的 MAXVALUE 分区时使用 REORGANIZE 拆分）。</div>
+    <div class="banner banner-info">配置表存储于 <span class="mono">partition_admin.partition_retention_config</span>，仅用于过期分区清理。分区过期判定：分区上界 ≤ 当前时间 − 保留天数（整个分区数据都已过期才删除），MAXVALUE 分区永不删除。分区预创建已拆分至独立「预创建分区」页面，由人工选择数据库和目标日期后生成计划并确认执行。</div>
     <div class="panel">
       <div class="panel-head"><h2>保留策略配置表</h2><span class="muted">共 ${state.configs.length} 条</span></div>
       <div class="panel-body no-pad table-wrap">
         <table>
-          <thead><tr><th>ID</th><th>数据库</th><th>表名</th><th>保留天数</th><th>时间类型</th><th>单次上限</th><th>预建分区</th><th>启用</th><th>备注</th><th>更新</th><th>操作</th></tr></thead>
-          <tbody>${rows || '<tr><td colspan="11" class="empty">暂无配置，请点击右上角「新增配置」</td></tr>'}</tbody>
+          <thead><tr><th>ID</th><th>数据库</th><th>表名</th><th>保留天数</th><th>时间类型</th><th>单次上限</th><th>启用</th><th>备注</th><th>更新</th><th>操作</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="10" class="empty">暂无配置，请点击右上角「新增配置」</td></tr>'}</tbody>
         </table>
       </div>
     </div>`;
@@ -211,7 +223,6 @@ function openConfigModal(id) {
     ['auto', 'auto（自动识别）'], ['datetime', 'datetime（日期/时间列）'], ['epoch_seconds', 'epoch_seconds（秒级时间戳）'],
     ['epoch_millis', 'epoch_millis（毫秒时间戳）'], ['yyyymmdd', 'yyyymmdd（YYYYMMDD 整数）'], ['to_days', 'to_days（TO_DAYS 表达式）'],
   ];
-  const intervals = [['', '关闭'], ['auto', 'auto（按最后两个分区自动识别）'], ['day', '日'], ['week', '周'], ['month', '月']];
   showModal(`
     <div class="modal">
       <div class="modal-head"><h3>${c ? '编辑保留策略' : '新增保留策略'}</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
@@ -229,13 +240,7 @@ function openConfigModal(id) {
             <select id="c-kind">${kinds.map(([v, l]) => `<option value="${v}" ${c && c.time_kind === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
             <div class="help-text">RANGE COLUMNS 时间列通常为 auto；分区边界为整数时如自动识别失败请指定时间语义。</div>
           </label>
-          <div class="field-row">
-            <label class="field">预建粒度
-              <select id="c-interval">${intervals.map(([v, l]) => `<option value="${v}" ${(c ? (c.precreate_interval || '') : '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
-            </label>
-            <label class="field">提前预建分区数<input id="c-ahead" type="number" min="0" max="366" value="${c ? (c.precreate_ahead || 0) : 0}" /></label>
-          </div>
-          <div class="help-text">预建：保证分区覆盖到「当前时间 + N 个粒度」之后，避免新数据写入 MAXVALUE 分区或因无分区而写入失败。新分区沿用已有分区的命名规则（如 p20260501）。单表单次最多预建 400 个分区，超出部分会在后续计划中继续补齐。暂不支持多列 RANGE COLUMNS 表。粒度选「关闭」或数量为 0 表示不预建。</div>
+          <div class="help-text">此处仅配置过期分区清理策略。分区预创建请在独立「预创建分区」页面操作，无需逐表配置。</div>
           <label class="field">备注<input id="c-remark" value="${c ? esc(c.remark || '') : ''}" placeholder="可填写业务说明" /></label>
           <label class="checkbox-line"><input id="c-enabled" type="checkbox" ${!c || c.enabled ? 'checked' : ''} /> 启用该清理策略</label>
         </form>
@@ -257,14 +262,11 @@ async function submitConfig(id) {
     partition_retention_days: parseInt(document.getElementById('c-days').value, 10),
     time_kind: document.getElementById('c-kind').value,
     max_drop_per_run: parseInt(document.getElementById('c-max').value, 10),
-    precreate_interval: document.getElementById('c-interval').value,
-    precreate_ahead: parseInt(document.getElementById('c-ahead').value, 10) || 0,
     remark: document.getElementById('c-remark').value.trim(),
     enabled: document.getElementById('c-enabled').checked,
   };
   if (!body.table_schema || !body.table_name) { errEl.textContent = '请填写数据库和表名'; return; }
   if (!body.partition_retention_days || body.partition_retention_days < 1) { errEl.textContent = '保留天数必须大于 0'; return; }
-  if (body.precreate_interval && body.precreate_ahead < 1) { errEl.textContent = '已选择预建粒度时，提前预建分区数必须大于 0'; return; }
   const btn = document.getElementById('config-save-btn');
   btn.disabled = true; btn.textContent = '保存中...';
   try {
@@ -471,13 +473,13 @@ function fallbackCopy(text) {
 function openConfirmModal(id) {
   const p = state.planDetail;
   if (!p) return;
-  const stmts = (p.items || []).filter(it => it.status === 'pending' && it.sql_text).map(it => `
+  const stmts = (p.items || []).filter(it => it.status === 'pending' && it.sql_text && it.action !== 'add').map(it => `
     <div class="sql-box"><code>${esc(it.sql_text)}</code></div>`).join('');
   showModal(`
     <div class="modal modal-wide">
-      <div class="modal-head"><h3>确认执行计划（清理过期分区 / 预建分区）</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
+      <div class="modal-head"><h3>确认执行清理计划</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
       <div class="modal-body">
-        <div class="banner banner-danger">确认后将真实执行以下 SQL（DROP PARTITION 清理过期分区 / ADD、REORGANIZE PARTITION 预建分区），被删除分区的数据<b>不可恢复</b>，请再次确认分区范围与保留天数无误！</div>
+        <div class="banner banner-danger">确认后将真实执行以下 SQL（DROP PARTITION 清理过期分区），被删除分区的数据<b>不可恢复</b>，请再次确认分区范围与保留天数无误！</div>
         <div class="sql-list">${stmts || '<div class="empty">没有可执行 SQL</div>'}</div>
       </div>
       <div class="modal-foot">
@@ -520,9 +522,316 @@ async function loadPlansQuiet() {
   try { state.plans = await api('/api/plans?limit=100'); renderPlanList(); } catch (e) { /* ignore */ }
 }
 
+/* ---------- precreate ---------- */
+async function renderPrecreate() {
+  const [schemas, plans] = await Promise.all([
+    api('/api/precreate/schemas'),
+    api('/api/precreate/plans?limit=100'),
+  ]);
+  state.precreateSchemas = schemas || [];
+  state.precreatePlans = plans || [];
+  if (!state.precreateSelected) state.precreateSelected = {};
+  const next = {};
+  state.precreateSchemas.forEach(x => { next[x.schema] = state.precreateSelected[x.schema] !== false; });
+  state.precreateSelected = next;
+
+  const box = document.getElementById('content');
+  const op = canOperate();
+  const schemaRows = state.precreateSchemas.map((x, i) => {
+    const open = !!state.precreateExpanded[x.schema];
+    const tables = (x.tables || []).map(t => `
+      <div class="pc-schema-table">
+        <span class="mono">${esc(t.table)}</span><span class="pc-rule ${t.is_time ? '' : 'pc-rule-non-time'}">（${esc(t.rule || '未知')}）</span>
+      </div>`).join('') || '<div class="pc-schema-table muted">该库下无 RANGE 分区表</div>';
+    return `
+    <div class="pc-schema-item">
+      <div class="pc-schema-row">
+        <button type="button" class="pc-expand-btn" id="pc-expand-btn-${i}" aria-expanded="${open}" title="展开/收起表清单" onclick="togglePcSchemaExpand(${i})">${open ? '▾' : '▸'}</button>
+        <input type="checkbox" aria-label="选择 ${esc(x.schema)}" ${state.precreateSelected[x.schema] ? 'checked' : ''} ${op ? '' : 'disabled'} onchange="togglePcSchema(${i}, this.checked)" />
+        <span class="mono pc-schema-name" onclick="togglePcSchemaExpand(${i})">${esc(x.schema)}</span>
+        <span class="muted">（${x.table_count} 张 RANGE 分区表）</span>
+      </div>
+      <div class="pc-schema-tables ${open ? '' : 'pc-hidden'}" id="pc-schema-tables-${i}">${tables}</div>
+    </div>`;
+  }).join('');
+  box.innerHTML = `
+    <div class="banner banner-info">分区预创建与分区清理相互独立，仅支持手工触发。自动扫描所选数据库下所有 RANGE / RANGE COLUMNS 时间分区表（忽略 HASH / LIST 分区），自动识别时间语义与日/周/月/年粒度，按目标日期补齐缺失分区；生成计划后需人工审核确认才会执行 DDL。不限制分区数量，由目标日期与表规则决定。</div>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>新建预创建计划</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-sm" ${op ? '' : 'disabled'} onclick="setAllPcSchemas(true)">全选</button>
+          <button class="btn btn-sm" ${op ? '' : 'disabled'} onclick="setAllPcSchemas(false)">全不选</button>
+          <button class="btn btn-sm" ${op ? '' : 'disabled'} onclick="invertPcSchemas()">反选</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="section-title" style="margin-top:0">选择数据库 schema（默认全选）</div>
+        <div style="max-height:240px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:14px">
+          ${schemaRows || '<div class="muted">暂无可选数据库</div>'}
+        </div>
+        <div class="field-row" style="align-items:end">
+          <label class="field">预创建到哪一天（目标日期）
+            <input id="pc-target" type="date" value="${esc(state.precreateTargetDate || '')}" ${op ? '' : 'disabled'} />
+            <div class="help-text">分区覆盖将包含目标日期当天，例如输入 2027-06-01，所有选中表补齐到覆盖 2027-06-01。</div>
+          </label>
+          <div style="margin-bottom:14px">
+            ${op ? '<button class="btn btn-primary" id="pc-generate-btn" onclick="generatePrecreatePlan()">生成预创建计划</button>' : '<span class="muted">只读用户不可生成或执行计划</span>'}
+          </div>
+        </div>
+        <div id="pc-error" class="error-text"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>预创建计划列表</h2><span class="muted">${state.precreatePlans.length} 条</span></div>
+      <div class="panel-body no-pad table-wrap">
+        <table>
+          <thead><tr><th>计划编号</th><th>状态</th><th>目标日期</th><th>选中库</th><th>生成人</th><th>创建时间</th><th>确认人</th><th>完成时间</th><th>操作</th></tr></thead>
+          <tbody id="pc-plan-rows">${precreatePlanRowsHtml()}</tbody>
+        </table>
+      </div>
+    </div>
+    <div id="precreate-detail"><div class="panel"><div class="empty">请选择上方预创建计划查看详情，或先生成新的预创建计划</div></div></div>`;
+
+  if (state.precreateSelectedPlanId && state.precreatePlans.some(p => p.id === state.precreateSelectedPlanId)) {
+    await loadPrecreateDetail(state.precreateSelectedPlanId);
+  } else {
+    state.precreateSelectedPlanId = null;
+  }
+}
+
+function precreatePlanRowsHtml() {
+  const rows = state.precreatePlans.map(p => `
+    <tr class="${p.id === state.precreateSelectedPlanId ? 'selected' : ''}">
+      <td class="mono">${esc(p.plan_no)}</td>
+      <td>${badge(p.status)}</td>
+      <td class="nowrap">${esc(p.target_date)}</td>
+      <td>${esc((p.selected_schemas || []).join(', ') || '-')}</td>
+      <td>${esc(p.operator || '-')}</td>
+      <td class="nowrap">${esc(p.created_at || '-')}</td>
+      <td>${esc(p.confirmed_by || '-')}</td>
+      <td class="nowrap">${esc(p.finished_at || '-')}</td>
+      <td><button class="link-btn" onclick="selectPrecreatePlan(${p.id})">查看</button></td>
+    </tr>`).join('');
+  return rows || '<tr><td colspan="9" class="empty">暂无预创建计划</td></tr>';
+}
+
+function togglePcSchema(i, checked) {
+  const sc = state.precreateSchemas[i];
+  if (!sc) return;
+  state.precreateSelected[sc.schema] = checked;
+}
+function togglePcSchemaExpand(i) {
+  const sc = state.precreateSchemas[i];
+  if (!sc) return;
+  const open = !state.precreateExpanded[sc.schema];
+  state.precreateExpanded[sc.schema] = open;
+  const listEl = document.getElementById('pc-schema-tables-' + i);
+  const btn = document.getElementById('pc-expand-btn-' + i);
+  if (listEl) listEl.classList.toggle('pc-hidden', !open);
+  if (btn) {
+    btn.textContent = open ? '▾' : '▸';
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+}
+function setAllPcSchemas(checked) {
+  state.precreateSchemas.forEach(x => { state.precreateSelected[x.schema] = checked; });
+  renderPrecreate().catch(err => toast(err.message, 'error'));
+}
+function invertPcSchemas() {
+  state.precreateSchemas.forEach(x => { state.precreateSelected[x.schema] = !state.precreateSelected[x.schema]; });
+  renderPrecreate().catch(err => toast(err.message, 'error'));
+}
+
+async function generatePrecreatePlan() {
+  const errEl = document.getElementById('pc-error');
+  if (errEl) errEl.textContent = '';
+  const selected = state.precreateSchemas.map(x => x.schema).filter(sc => state.precreateSelected[sc]);
+  const target = (document.getElementById('pc-target') || {}).value || '';
+  if (!selected.length) { if (errEl) errEl.textContent = '请至少选择一个数据库 schema'; return; }
+  if (!target) { if (errEl) errEl.textContent = '请输入目标日期'; return; }
+  const btn = document.getElementById('pc-generate-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '生成中...'; }
+  try {
+    const plan = await api('/api/precreate/plans/preview', { method: 'POST', body: { schemas: selected, target_date: target } });
+    state.precreateSelectedPlanId = plan.id;
+    state.precreateTargetDate = target;
+    toast(`预创建计划已生成：${plan.plan_no}`, 'success');
+    navigate('precreate');
+  } catch (e) {
+    if (errEl) errEl.textContent = e.message;
+    if (btn) { btn.disabled = false; btn.textContent = '生成预创建计划'; }
+  }
+}
+
+function selectPrecreatePlan(id) {
+  state.precreateSelectedPlanId = id;
+  const tbody = document.getElementById('pc-plan-rows');
+  if (tbody) tbody.innerHTML = precreatePlanRowsHtml();
+  loadPrecreateDetail(id).catch(err => toast(err.message, 'error'));
+}
+
+async function loadPrecreateDetail(id) {
+  const [plan, logs] = await Promise.all([
+    api('/api/precreate/plans/' + id),
+    api('/api/precreate/plans/' + id + '/logs'),
+  ]);
+  state.precreatePlanDetail = plan;
+  state.precreatePlanLogs = logs || [];
+  renderPrecreateDetail();
+}
+
+function renderPrecreateDetail() {
+  const el = document.getElementById('precreate-detail');
+  const p = state.precreatePlanDetail;
+  if (!el || !p) return;
+  const op = canOperate();
+  const actionBtns = p.status === 'pending_confirm' && op
+    ? `<button class="btn btn-primary" onclick="openPrecreateConfirmModal(${p.id})">确认执行</button>
+       <button class="btn" onclick="askCancelPrecreate(${p.id})">取消计划</button>` : '';
+  const itemsHtml = (p.items || []).map(it => {
+    const partsRows = (it.partitions || []).map(x => `
+      <tr>
+        <td class="mono">${esc(x.name)}</td>
+        <td class="nowrap">${esc(x.lower_bound)}</td>
+        <td class="nowrap">${esc(x.upper_bound)}</td>
+      </tr>`).join('');
+    const partsTable = (it.partitions && it.partitions.length) ? `
+      <div class="section-title">将新增的分区（${it.partition_count} 个）</div>
+      <div class="table-wrap" style="border:1px solid var(--border);border-radius:8px;overflow:hidden">
+        <table><thead><tr><th>分区名</th><th>数据下界</th><th>数据上界（开区间）</th></tr></thead>
+        <tbody>${partsRows}</tbody></table>
+      </div>` : '';
+    const sqlBox = it.sql_text ? `
+      <div class="sql-box"><button class="copy-btn" onclick="copySql(this)">复制</button><code>${esc(it.sql_text)}</code></div>` : '';
+    return `
+      <div class="item-card">
+        <div class="item-head">
+          <div>
+            <div class="item-title mono">${esc(it.table_schema)}.${esc(it.table_name)} <span class="muted" style="font-family:inherit;font-weight:normal">· 预创建分区</span></div>
+            <div class="item-facts">
+              <span>分区类型 ${esc(it.partition_method || '-')}</span>
+              <span>时间语义 ${esc(it.time_kind || '-')}</span>
+              <span>识别粒度 ${esc(intervalLabel(it.partition_interval))}</span>
+              <span>目标日期 ${esc(it.target_date || '-')}</span>
+              <span>当前最大上界 ${esc(it.base_upper_bound || '-')}</span>
+              <span>新增分区 ${it.partition_count} 个</span>
+              ${it.duration_ms ? `<span>耗时 ${it.duration_ms} ms</span>` : ''}
+            </div>
+          </div>
+          ${badge(it.status)}
+        </div>
+        <div class="item-body">
+          ${it.note ? `<div class="note-line">${esc(it.note)}</div>` : ''}
+          ${it.error ? `<div class="error-line">${esc(it.error)}</div>` : ''}
+          ${partsTable}
+          ${sqlBox}
+        </div>
+      </div>`;
+  }).join('');
+  const logsHtml = (state.precreatePlanLogs || []).map(l => `
+    <tr>
+      <td class="nowrap">${esc(l.created_at)}</td>
+      <td>${esc(l.table_schema)}.${esc(l.table_name)}</td>
+      <td>${badge(l.status, 'log')}</td>
+      <td class="mono" style="max-width:360px;word-break:break-all">${esc(l.sql_text)}</td>
+      <td class="nowrap">${l.duration_ms} ms</td>
+      <td>${esc(l.error || '-')}</td>
+    </tr>`).join('');
+  let banner = '';
+  if (p.status === 'pending_confirm') banner = `<div class="banner banner-warn">计划待人工确认：请仔细核对各表识别到的粒度、待新增分区范围与 SQL，确认无误后点击「确认执行」。</div>`;
+  if (p.status === 'expired') banner = `<div class="banner banner-danger">计划已失效：${esc(p.error || '分区元数据已变化，请重新生成预创建计划')}</div>`;
+  if (p.status === 'canceled') banner = `<div class="banner banner-info">计划已取消，未执行任何 DDL。</div>`;
+  if (p.status === 'noop') banner = `<div class="banner banner-info">所选数据库中所有时间分区表均已覆盖目标日期或无需处理，本次计划无需执行任何 DDL。</div>`;
+  if (p.status === 'executing') banner = `<div class="banner banner-warn">计划正在执行中。</div>`;
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-head">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><h2 class="mono">${esc(p.plan_no)}</h2>${badge(p.status)}</div>
+        <div style="display:flex;gap:8px">${actionBtns}</div>
+      </div>
+      <div class="panel-body">
+        ${banner}
+        ${p.error && p.status !== 'expired' ? `<div class="error-line">${esc(p.error)}</div>` : ''}
+        <div class="detail-meta">
+          <div class="meta-item"><div class="k">目标日期</div><div class="v">${esc(p.target_date || '-')}</div></div>
+          <div class="meta-item"><div class="k">选中数据库</div><div class="v">${esc((p.selected_schemas || []).join(', ') || '-')}</div></div>
+          <div class="meta-item"><div class="k">生成人</div><div class="v">${esc(p.operator || '-')}</div></div>
+          <div class="meta-item"><div class="k">创建时间</div><div class="v">${esc(p.created_at || '-')}</div></div>
+          <div class="meta-item"><div class="k">确认人</div><div class="v">${esc(p.confirmed_by || '-')}</div></div>
+          <div class="meta-item"><div class="k">确认时间</div><div class="v">${esc(p.confirmed_at || '-')}</div></div>
+          <div class="meta-item"><div class="k">完成时间</div><div class="v">${esc(p.finished_at || '-')}</div></div>
+        </div>
+        <div class="section-title">表级预创建明细</div>
+        ${itemsHtml || '<div class="empty">所选数据库下没有 RANGE / RANGE COLUMNS 时间分区表</div>'}
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>执行 SQL 日志</h2><span class="muted">${(state.precreatePlanLogs || []).length} 条</span></div>
+      <div class="panel-body no-pad table-wrap">
+        <table><thead><tr><th>时间</th><th>目标表</th><th>状态</th><th>SQL</th><th>耗时</th><th>错误</th></tr></thead>
+        <tbody>${logsHtml || '<tr><td colspan="6" class="empty">暂无执行日志</td></tr>'}</tbody></table>
+      </div>
+    </div>`;
+}
+
+function openPrecreateConfirmModal(id) {
+  const p = state.precreatePlanDetail;
+  if (!p) return;
+  const pending = (p.items || []).filter(it => it.status === 'pending' && it.sql_text);
+  const stmts = pending.map(it => `<div class="sql-box"><code>${esc(it.sql_text)}</code></div>`).join('');
+  showModal(`
+    <div class="modal modal-wide">
+      <div class="modal-head"><h3>确认执行预创建计划</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
+      <div class="modal-body">
+        <div class="banner banner-danger">确认后将真实执行以下 SQL：对 <b>${pending.length}</b> 张表执行 ADD PARTITION / REORGANIZE PARTITION 预创建分区，请再次确认目标日期、分区范围与 SQL 无误。</div>
+        <div class="sql-list">${stmts || '<div class="empty">没有可执行 SQL</div>'}</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn btn-primary" id="pc-confirm-exec-btn" onclick="doConfirmPrecreate(${id})">确认执行</button>
+      </div>
+    </div>`);
+}
+
+async function doConfirmPrecreate(id) {
+  const btn = document.getElementById('pc-confirm-exec-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '执行中...'; }
+  try {
+    const plan = await api('/api/precreate/plans/' + id + '/confirm', { method: 'POST' });
+    closeModal();
+    const ok = plan.status === 'success';
+    toast(ok ? '预创建计划执行成功' : `执行完成，状态：${STATUS_LABEL[plan.status] || plan.status}`, ok ? 'success' : 'error');
+    state.precreateSelectedPlanId = id;
+    navigate('precreate');
+  } catch (e) {
+    closeModal();
+    toast(e.message, 'error');
+    loadPrecreateDetail(id).catch(() => {});
+  }
+}
+
+function askCancelPrecreate(id) {
+  showModal(`
+    <div class="modal">
+      <div class="modal-head"><h3>取消预创建计划</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
+      <div class="modal-body">确定取消该预创建计划吗？取消后不会执行任何 DDL，可重新生成计划。</div>
+      <div class="modal-foot"><button class="btn" onclick="closeModal()">返回</button><button class="btn btn-danger" onclick="doCancelPrecreate(${id})">确认取消</button></div>
+    </div>`);
+}
+async function doCancelPrecreate(id) {
+  try {
+    await api('/api/precreate/plans/' + id + '/cancel', { method: 'POST' });
+    closeModal(); toast('预创建计划已取消', 'success');
+    state.precreateSelectedPlanId = id;
+    await renderPrecreate();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
 /* ---------- logs ---------- */
 async function renderLogs() {
-  const [logs, audits] = await Promise.all([api('/api/logs?limit=200'), api('/api/audits?limit=200')]);
+  const q = state.logsType ? '&plan_type=' + encodeURIComponent(state.logsType) : '';
+  const [logs, audits] = await Promise.all([api('/api/logs?limit=200' + q), api('/api/audits?limit=200')]);
   state.logsData = logs;
   state.auditsData = audits;
   const box = document.getElementById('content');
@@ -530,14 +839,25 @@ async function renderLogs() {
     <div class="panel">
       <div class="panel-head">
         <h2>执行与审计日志</h2>
-        <div class="seg">
-          <button id="seg-exec" class="${state.logsTab === 'exec' ? 'active' : ''}" onclick="switchLogsTab('exec')">执行 SQL 日志</button>
-          <button id="seg-audit" class="${state.logsTab === 'audit' ? 'active' : ''}" onclick="switchLogsTab('audit')">审计日志</button>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <select onchange="setLogsType(this.value)" style="padding:5px 8px;border:1px solid #cbd5e1;border-radius:7px;font-size:12px">
+            <option value="" ${state.logsType === '' ? 'selected' : ''}>全部类型</option>
+            <option value="drop" ${state.logsType === 'drop' ? 'selected' : ''}>清理</option>
+            <option value="precreate" ${state.logsType === 'precreate' ? 'selected' : ''}>预创建</option>
+          </select>
+          <div class="seg">
+            <button id="seg-exec" class="${state.logsTab === 'exec' ? 'active' : ''}" onclick="switchLogsTab('exec')">执行 SQL 日志</button>
+            <button id="seg-audit" class="${state.logsTab === 'audit' ? 'active' : ''}" onclick="switchLogsTab('audit')">审计日志</button>
+          </div>
         </div>
       </div>
       <div class="panel-body no-pad table-wrap" id="logs-body"></div>
     </div>`;
   renderLogsBody();
+}
+function setLogsType(v) {
+  state.logsType = v;
+  renderLogs().catch(err => toast(err.message, 'error'));
 }
 function switchLogsTab(tab) {
   state.logsTab = tab;
@@ -552,6 +872,7 @@ function renderLogsBody() {
     const rows = (state.logsData || []).map(l => `
       <tr>
         <td class="nowrap">${esc(l.created_at)}</td>
+        <td>${esc(planTypeLabel(l.plan_type))}</td>
         <td class="nowrap">#${l.plan_id}</td>
         <td>${esc(TRIGGER_LABEL[l.trigger_type] || l.trigger_type)}</td>
         <td>${esc(l.table_schema)}.${esc(l.table_name)}</td>
@@ -560,8 +881,8 @@ function renderLogsBody() {
         <td class="nowrap">${l.duration_ms} ms</td>
         <td>${esc(l.error || '-')}</td>
       </tr>`).join('');
-    el.innerHTML = `<table><thead><tr><th>时间</th><th>计划</th><th>触发</th><th>目标表</th><th>状态</th><th>SQL</th><th>耗时</th><th>错误</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="8" class="empty">暂无执行日志</td></tr>'}</tbody></table>`;
+    el.innerHTML = `<table><thead><tr><th>时间</th><th>类型</th><th>计划</th><th>触发</th><th>目标表</th><th>状态</th><th>SQL</th><th>耗时</th><th>错误</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="9" class="empty">暂无执行日志</td></tr>'}</tbody></table>`;
   } else {
     const rows = (state.auditsData || []).map(a => `
       <tr>
@@ -618,7 +939,7 @@ async function renderSchedule() {
         </div>
       </div>
     </div>
-    <div class="banner banner-info">定时任务触发后会在「清理计划」中生成计划记录：dry_run 记录 SQL 日志但不执行；approve 等待人工确认；auto 直接执行并记录 SQL 日志。多副本部署时通过 TiDB 集群锁保证同一时刻只有一个执行者。</div>`;
+    <div class="banner banner-info">定时任务仅用于过期分区清理，触发后会在「清理计划」中生成计划记录：dry_run 记录 SQL 日志但不执行；approve 等待人工确认；auto 直接执行并记录 SQL 日志。分区预创建不走定时任务，请在「预创建分区」页面手工操作。多副本部署时通过 TiDB 集群锁保证同一时刻只有一个执行者。</div>`;
 }
 
 async function saveSchedule() {

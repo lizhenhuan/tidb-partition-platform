@@ -19,7 +19,6 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"partition-platform/internal/model"
-	"partition-platform/internal/planner"
 	"partition-platform/internal/scheduler"
 	"partition-platform/internal/service"
 	"partition-platform/internal/store"
@@ -117,6 +116,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/plans/{id}/cancel", s.auth("operator", s.cancelPlan))
 	mux.HandleFunc("GET /api/plans/{id}/logs", s.auth("viewer", s.planLogs))
 
+	mux.HandleFunc("GET /api/precreate/schemas", s.auth("viewer", s.precreateSchemas))
+	mux.HandleFunc("POST /api/precreate/plans/preview", s.auth("operator", s.previewPrecreate))
+	mux.HandleFunc("GET /api/precreate/plans", s.auth("viewer", s.listPrecreatePlans))
+	mux.HandleFunc("GET /api/precreate/plans/{id}", s.auth("viewer", s.getPrecreatePlan))
+	mux.HandleFunc("POST /api/precreate/plans/{id}/confirm", s.auth("operator", s.confirmPrecreate))
+	mux.HandleFunc("POST /api/precreate/plans/{id}/cancel", s.auth("operator", s.cancelPrecreate))
+	mux.HandleFunc("GET /api/precreate/plans/{id}/logs", s.auth("viewer", s.precreatePlanLogs))
+
 	mux.HandleFunc("GET /api/logs", s.auth("viewer", s.listLogs))
 	mux.HandleFunc("GET /api/audits", s.auth("viewer", s.listAudits))
 	mux.HandleFunc("GET /api/overview", s.auth("viewer", s.overview))
@@ -210,8 +217,6 @@ type configRequest struct {
 	TimeKind               string `json:"time_kind"`
 	Enabled                *bool  `json:"enabled"`
 	MaxDropPerRun          int    `json:"max_drop_per_run"`
-	PrecreateInterval      string `json:"precreate_interval"`
-	PrecreateAhead         int    `json:"precreate_ahead"`
 	Remark                 string `json:"remark"`
 }
 
@@ -239,18 +244,6 @@ func (s *Server) validateConfigReq(r *http.Request, req *configRequest) error {
 	}
 	if req.MaxDropPerRun < 1 || req.MaxDropPerRun > 10000 {
 		return errors.New("单次最大删除分区数必须在 1~10000 之间")
-	}
-	req.PrecreateInterval = strings.ToLower(strings.TrimSpace(req.PrecreateInterval))
-	if !planner.ValidInterval(req.PrecreateInterval) {
-		return fmt.Errorf("不支持的预建粒度: %s（可选 auto/day/week/month，留空表示关闭）", req.PrecreateInterval)
-	}
-	if req.PrecreateAhead < 0 || req.PrecreateAhead > 366 {
-		return errors.New("提前预建分区数必须在 0~366 之间")
-	}
-	if req.PrecreateInterval == "" {
-		req.PrecreateAhead = 0
-	} else if req.PrecreateAhead == 0 {
-		return errors.New("已选择预建粒度时，提前预建分区数必须大于 0")
 	}
 	if _, err := s.svc.ValidateTable(r.Context(), req.TableSchema, req.TableName); err != nil {
 		return err
@@ -288,7 +281,6 @@ func (s *Server) createConfig(w http.ResponseWriter, r *http.Request, u *Claims)
 		ClusterID: "default", TableSchema: req.TableSchema, TableName: req.TableName,
 		RetentionDays: req.PartitionRetentionDays, TimeKind: req.TimeKind, Enabled: enabled,
 		MaxDropPerRun: req.MaxDropPerRun, Remark: strings.TrimSpace(req.Remark),
-		PrecreateInterval: req.PrecreateInterval, PrecreateAhead: req.PrecreateAhead,
 		CreatedBy: u.Username, UpdatedBy: u.Username,
 	}
 	if err := s.store.CreateConfig(r.Context(), cfg); err != nil {
@@ -329,8 +321,6 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request, u *Claims)
 	existing.RetentionDays = req.PartitionRetentionDays
 	existing.TimeKind = req.TimeKind
 	existing.MaxDropPerRun = req.MaxDropPerRun
-	existing.PrecreateInterval = req.PrecreateInterval
-	existing.PrecreateAhead = req.PrecreateAhead
 	existing.Remark = strings.TrimSpace(req.Remark)
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled
@@ -477,7 +467,12 @@ func (s *Server) planLogs(w http.ResponseWriter, r *http.Request, u *Claims) {
 
 func (s *Server) listLogs(w http.ResponseWriter, r *http.Request, u *Claims) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	logs, err := s.store.ListLogs(r.Context(), limit)
+	planType := strings.TrimSpace(r.URL.Query().Get("plan_type"))
+	if planType != "" && planType != "drop" && planType != "precreate" {
+		writeErr(w, http.StatusBadRequest, "plan_type 仅支持 drop / precreate")
+		return
+	}
+	logs, err := s.store.ListLogs(r.Context(), limit, planType)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -573,6 +568,111 @@ func (s *Server) triggerSchedule(w http.ResponseWriter, r *http.Request, u *Clai
 	}
 	s.store.AddAudit(r.Context(), u.Username, "trigger_schedule", plan.PlanNo, "mode="+plan.Mode)
 	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) precreateSchemas(w http.ResponseWriter, r *http.Request, u *Claims) {
+	schemas, err := s.svc.ListPrecreateSchemas(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if schemas == nil {
+		schemas = []service.PrecreateSchema{}
+	}
+	writeJSON(w, http.StatusOK, schemas)
+}
+
+func (s *Server) previewPrecreate(w http.ResponseWriter, r *http.Request, u *Claims) {
+	var req struct {
+		Schemas    []string `json:"schemas"`
+		TargetDate string   `json:"target_date"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	plan, err := s.svc.PreviewPrecreate(r.Context(), u.Username, req.Schemas, req.TargetDate)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) listPrecreatePlans(w http.ResponseWriter, r *http.Request, u *Claims) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	plans, err := s.store.ListPrecreatePlans(r.Context(), limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if plans == nil {
+		plans = []model.PrecreatePlan{}
+	}
+	writeJSON(w, http.StatusOK, plans)
+}
+
+func (s *Server) getPrecreatePlan(w http.ResponseWriter, r *http.Request, u *Claims) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "无效的计划 ID")
+		return
+	}
+	plan, err := s.store.GetPrecreatePlan(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "预创建计划不存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) confirmPrecreate(w http.ResponseWriter, r *http.Request, u *Claims) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "无效的计划 ID")
+		return
+	}
+	plan, err := s.svc.ConfirmPrecreate(r.Context(), id, u.Username)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) cancelPrecreate(w http.ResponseWriter, r *http.Request, u *Claims) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "无效的计划 ID")
+		return
+	}
+	plan, err := s.svc.CancelPrecreate(r.Context(), id, u.Username)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) precreatePlanLogs(w http.ResponseWriter, r *http.Request, u *Claims) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "无效的计划 ID")
+		return
+	}
+	logs, err := s.store.ListPrecreatePlanLogs(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if logs == nil {
+		logs = []model.ExecutionLog{}
+	}
+	writeJSON(w, http.StatusOK, logs)
 }
 
 func (s *Server) metaPartitions(w http.ResponseWriter, r *http.Request, u *Claims) {
