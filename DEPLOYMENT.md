@@ -1,6 +1,6 @@
 # TiDB 分区表历史分区清理平台 — 环境搭建与部署文档
 
-版本：v1.0.0（2026-12-17）
+版本：v1.1.0（2026-12-18）
 
 ## 1. 交付物与架构
 
@@ -14,8 +14,8 @@
 发布包内容（按 CPU 架构区分 linux-amd64 / linux-arm64）：
 
 ```
-partition-platform                  # 可执行文件
-schema.sql                          # 控制面系统表建表 SQL
+partition-platform                  # 可执行文件（v1.1.0）
+schema.sql                          # 控制面系统表建表 SQL（全新初始化）
 partition-platform.env.example      # 环境变量样例
 partition-platform.service          # systemd 服务文件
 init_db.sh                          # 手动初始化系统表脚本
@@ -26,12 +26,20 @@ DEPLOYMENT.md                       # 本文档
 README.md                           # 项目说明
 ```
 
+从 v1.0.0 升级的场景另需源码仓库中的 `migrations/upgrade_v1.0.0_to_v1.1.0.sql`（普通 `ADD COLUMN`，供无 `ALTER partition_admin` 权限时由 DBA 手工补列）。
+
+v1.1.0 相对 v1.0.0 的主要变化：
+- 保留策略新增「预建未来分区」（`precreate_interval` / `precreate_ahead`），计划可生成 `ADD PARTITION` / `REORGANIZE PARTITION` SQL，详见 3.4；
+- 兼容 TiDB v6.5 ~ v9.0（v6.5 不支持 `REORGANIZE PARTITION`，带 MAXVALUE 的预建自动跳过并提示），详见 3.4 兼容性矩阵；
+- 新增环境变量 `APP_NAME`（多项目部署时区分页面显示名称）与 `APP_TIMEZONE`（可配置调度/分区时区，默认 `Asia/Shanghai`），详见 4.2；
+- 控制面表升级支持启动自动补列，并提供 v1.0.0 → v1.1.0 手工升级脚本，详见第 9 节。
+
 ## 2. 环境要求
 
 | 项目 | 要求 |
 | --- | --- |
 | 操作系统 | Linux x86_64（amd64）或 Linux arm64；也提供 macOS 本地开发二进制 |
-| TiDB | v7.1+（已在 v7.1.9 / Core v8.5.5 验证），标准 MySQL 协议端口可达 |
+| TiDB | v6.5+（已验证 v6.5.12 / v7.1.6 / v7.5.8 / v8.1.2 / v8.5.1 / v8.5.8 / v9.0.0-beta.2，其中 v6.5 不支持 REORGANIZE PARTITION，详见 3.4 兼容性矩阵），标准 MySQL 协议端口可达 |
 | 网络 | 平台服务器能访问 TiDB 端口（示例 4704，默认 4000）；用户浏览器能访问平台端口 18080 |
 | 时区 | 平台内部按 `APP_TIMEZONE`（默认 `Asia/Shanghai`）计算分区边界；建议 TiDB 集群时区与之一致 |
 | 外部依赖 | 后端无其他依赖；`mysql` 客户端仅在手动建表/导入演示数据时需要 |
@@ -74,6 +82,7 @@ GRANT SELECT ON `information_schema`.* TO 'partition_mgr'@'%';
 - 创建全部控制面表（IF NOT EXISTS）
 - 若 `platform_user` 为空，自动写入 3 个默认账号（见 3.3）
 - 若 `schedule_config` 无记录，自动写入默认定时配置（启用=0，mode=approve，cron=`0 2 * * *`，时区默认 Asia/Shanghai，启动时会同步为 `APP_TIMEZONE` 配置值）
+- 从 v1.0.0 升级时，自动检查 `information_schema.columns`，仅对缺失的列执行普通 `ALTER TABLE ... ADD COLUMN` 补充 v1.1.0 新增列（`precreate_interval`、`precreate_ahead`、`action`），无需重跑 `schema.sql`；如使用最小权限账号（无 `ALTER partition_admin` 权限），请先由 DBA 执行 `migrations/upgrade_v1.0.0_to_v1.1.0.sql`（见第 9 节）
 
 **方式 B：DBA 预初始化系统表**
 
@@ -94,9 +103,9 @@ mysql -h 192.168.2.1 -P 4704 -u root -p < schema.sql
 | 表名 | 用途 |
 | --- | --- |
 | `platform_user` | 平台登录用户（用户名、bcrypt 密码哈希、角色、启用状态） |
-| `partition_retention_config` | 保留策略配置表（`table_schema`、`table_name`、`partition_retention_days` 等） |
+| `partition_retention_config` | 保留策略配置表（`table_schema`、`table_name`、`partition_retention_days`、`time_kind`、`precreate_interval`、`precreate_ahead` 等） |
 | `partition_drop_plan` | 清理计划主表（状态、触发方式、模式、快照哈希、操作人、时间） |
-| `partition_drop_item` | 计划明细（每张表的截止时间、过期分区列表 JSON、生成 SQL、执行状态/耗时/错误） |
+| `partition_drop_item` | 计划明细（每张表的操作类型 `action`=drop/add、截止时间、过期或预建分区列表 JSON、生成 SQL、状态/耗时/错误） |
 | `execution_log` | 每条执行 SQL 的日志（SQL 文本、状态、影响分区数、耗时、错误） |
 | `audit_log` | 操作审计日志（登录、配置变更、生成/确认/取消计划、调度变更等） |
 | `schedule_config` | 定时任务配置（单行 id=1：cron、时区、模式、启停） |
@@ -141,7 +150,7 @@ TIDB_DSN='partition_mgr:ChangeMe_StrongPwd@tcp(192.168.2.1:4704)/?parseTime=true
 
 #### 预建未来分区（v1.1.0 新增）
 
-在保留策略中设置「预建粒度」（`precreate_interval`：`auto` / `day` / `week` / `month`，留空关闭）和「提前预建分区数」（`precreate_ahead`，0~366），平台在生成计划时会额外生成一条预建 SQL，保证分区上界覆盖到 **当前时间 + N 个粒度** 之后，避免"分区用完、新数据全部写进 MAXVALUE 分区"或"无匹配分区导致写入失败"。
+在保留策略中设置「预建粒度」（`precreate_interval`：`auto` / `day` / `week` / `month`，留空关闭）和「提前预建分区数」（`precreate_ahead`，0~366；选择粒度时必须为 1~366，留空粒度时自动置 0 表示关闭），平台在生成计划时会额外生成一条预建 SQL，保证分区上界覆盖到 **当前时间 + N 个粒度** 之后，避免"分区用完、新数据全部写进 MAXVALUE 分区"或"无匹配分区导致写入失败"。
 
 | 表的现状 | 生成的 SQL | 说明 |
 | --- | --- | --- |
@@ -157,7 +166,7 @@ TIDB_DSN='partition_mgr:ChangeMe_StrongPwd@tcp(192.168.2.1:4704)/?parseTime=true
 - 暂不支持多列 `RANGE COLUMNS(a, b)` 表的预建（边界无法解析，预览时标记 `skipped`，不会执行 DDL）。
 - 检查 MAXVALUE 分区是否为空失败（如缺少 `SELECT` 权限、超时）时，只有该表的预建项标记 `skipped` 并给出原因，过期分区清理不受影响。
 - 预建的目标覆盖时间以 **预览时刻** 为基准（保存在计划条目中），跨零点/跨月确认不会导致计划失效；确认时如果预建条件发生变化（边界被修改、MAXVALUE 变为非空、探测失败、配置变更），只跳过该预建项，清理项照常执行。
-- 预建项与清理项走同一套「预览 → 确认 → 执行」流程、快照校验（确认时边界或 MAXVALUE 状态变化会使计划失效）和定时模式（dry_run / approve / auto）；同一张表先执行清理、再执行预建。
+- 预建项与清理项走同一套「预览 → 确认 → 执行」流程、快照校验（确认时与清理相关的分区元数据变化会使整单计划失效；仅预建条件变化时只跳过预建项，清理项照常执行）和定时模式（dry_run / approve / auto）；同一张表先执行清理、再执行预建。
 - 账号权限：预建需要业务库的 `ALTER` 权限，检查 MAXVALUE 分区是否为空需要 `SELECT` 权限（见 3.1 示例）。
 
 #### TiDB 版本兼容性矩阵（v1.1.0）
@@ -237,7 +246,7 @@ mysql -h 192.168.2.1 -P 4704 -u root -p < demo_seed.sql
 ```bash
 sudo useradd -r -s /sbin/nologin partition || true
 sudo mkdir -p /opt/partition-platform /etc/partition-platform
-sudo tar -xzf partition-platform-1.0.0-linux-amd64.tar.gz -C /opt/partition-platform --strip-components=1
+sudo tar -xzf partition-platform-1.1.0-linux-amd64.tar.gz -C /opt/partition-platform --strip-components=1
 sudo chmod +x /opt/partition-platform/partition-platform /opt/partition-platform/init_db.sh
 ```
 
@@ -262,6 +271,11 @@ sudo chmod 600 /etc/partition-platform/partition-platform.env
 | `SESSION_SECRET` | 建议 | 登录 Cookie HMAC 签名密钥；建议 32 位以上随机串。不设置则每次启动随机生成，重启后需重新登录 |
 
 生成随机密钥示例：`openssl rand -hex 32`。
+
+注意事项：
+- `APP_NAME` 仅在页面渲染（浏览器标题、登录页标题、左上角侧边栏）时使用，修改后重启服务生效；留空或未配置时默认 `TiDB 分区管理平台`。
+- `APP_TIMEZONE` 必须是合法的 IANA 时区名称（如 `Asia/Shanghai`、`America/New_York`、`UTC`）；非法值会导致进程启动失败并记录 `invalid APP_TIMEZONE` 日志。修改时需同步调整 `TIDB_DSN` 中的 `loc`（URL 编码，如 `America%2FNew_York`），否则数据库时间与平台计算时区会不一致。
+- 多项目部署建议：每个项目独立一套进程与配置文件（如 `/etc/partition-platform/project-a.env`），分别设置不同的 `APP_NAME`（页面区分）、`ADDR`（监听端口）、`TIDB_DSN` 和 `APP_TIMEZONE`；如共用同一 TiDB 集群的控制面库，需确认 `partition_admin` 与业务库权限互不冲突。
 
 ### 4.3 初始化系统表
 
@@ -344,15 +358,18 @@ curl -s -b /tmp/pp.cookies http://127.0.0.1:18080/api/plans/{plan_id}/logs
 
 ### 5.4 验收步骤
 
-1. 登录 → 「配置管理」新增/确认 4 条演示策略（`db1.t1 180`、`db2.t2 30`、`db3.t3 180`、`db4.t4 180`）。
-2. 点击「生成清理计划」→ 在「清理计划」页检查每张表的截止时间、过期分区名与上下界、预估行数及生成的 SQL。
-3. 点击「确认执行」→ 二次确认后执行；结果状态应为 `success`，每张表显示耗时；「执行日志」可看到每张表完整 SQL 记录。
-4. 再次生成计划应显示「无需清理/无过期分区」（演示预期：db1 保留约 180~181 天，db2 保留约 5 个完整周即 30~35 天，db3/db4 保留 7 个月即 180~210 天；`pmax` 永不删除）。
-5. 「定时任务」页可修改 cron（默认 `0 2 * * *`，时区由 `APP_TIMEZONE` 配置）、模式（dry_run / approve / auto）、启停，并可点击「立即触发一次」验证。
+1. 登录 → 确认页面标题、左上角项目名显示为 `APP_NAME` 配置值（未配置时为 `TiDB 分区管理平台`）。
+2. 「配置管理」新增/确认 4 条演示策略（`db1.t1 180`、`db2.t2 30`、`db3.t3 180`、`db4.t4 180`）。
+3. 点击「生成清理计划」→ 在「清理计划」页检查每张表的截止时间、过期分区名与上下界、预估行数及生成的 SQL（截止时间应使用 `APP_TIMEZONE` 对应时区）。
+4. 点击「确认执行」→ 二次确认后执行；结果状态应为 `success`，每张表显示耗时；「执行日志」可看到每张表完整 SQL 记录。
+5. 再次生成计划应显示「无需清理/无过期分区」（演示预期：db1 保留约 180~181 天，db2 保留约 5 个完整周即 30~35 天，db3/db4 保留 7 个月即 180~210 天；`pmax` 永不删除）。
+6. **预建分区验收**：编辑任一演示策略，设置预建粒度（如 `day`）与提前预建数（如 `3`）并保存；点击「生成清理计划」，确认出现 `action=add` 的预建项及 `ADD PARTITION` 或 `REORGANIZE PARTITION` SQL；确认执行后 `SHOW CREATE TABLE db1.t1` 应看到新增分区；再次预览预建项应为无需预建。带 MAXVALUE 的表在 TiDB v6.5 上应标记 `skipped` 并提示不支持 `REORGANIZE PARTITION`，MAXVALUE 已有数据时应标记 `skipped` 并提示人工处理。
+7. 「定时任务」页可修改 cron（默认 `0 2 * * *`，时区由 `APP_TIMEZONE` 配置）、模式（dry_run / approve / auto）、启停，并可点击「立即触发一次」验证（计划中同时包含过期的清理项和需要补充的预建项）。
 
 ## 6. 定时任务与日志说明
 
 - 调度时区由 `APP_TIMEZONE` 配置（默认 `Asia/Shanghai`）；默认每天 02:00 执行，初始为**停用**状态，需在页面启用。
+- 定时任务与手动「生成清理计划」走同一套逻辑：同时包含过期分区的清理项（drop）和需要补充的预建项（add），同一张表先清理、再预建；`dry_run` / `approve` / `auto` 对预建项同样生效。
 - 模式：
   - `dry_run`：只生成计划并记录 `execution_log`（状态 dry_run）与 JSON 日志中的 SQL，不执行 DDL；
   - `approve`：生成待确认计划，人工在页面确认后执行；
@@ -377,6 +394,13 @@ curl -s -b /tmp/pp.cookies http://127.0.0.1:18080/api/plans/{plan_id}/logs
 | 执行失败 `Error 1142 / command denied` | 平台 TiDB 账号缺少目标库 `ALTER/DROP` 权限，重新授权 |
 | 定时任务未触发 | 「定时任务」页确认已启用、cron 表达式为 5 段（分 时 日 月 周）、查看 `next_run` 和 `journalctl` 中 `scheduled run triggered` |
 | 分区边界/时间显示时区不对 | 平台时区由 `APP_TIMEZONE` 决定（默认 `Asia/Shanghai`）；请确认服务器、TiDB 时区以及 `TIDB_DSN` 中的 `loc` 参数与之一致 |
+| 启动失败，日志提示 `invalid APP_TIMEZONE` | `APP_TIMEZONE` 不是合法的 IANA 时区名；改为 `Asia/Shanghai` 等合法名称，并同步修改 `TIDB_DSN` 的 `loc` |
+| 页面左上角/浏览器标题项目名不对 | 检查 env 中 `APP_NAME` 是否已设置并重启服务；不配置时默认 `TiDB 分区管理平台` |
+| 预建项 `skipped`：`MAXVALUE 分区 ... 中已有数据` | 拆分已有数据的 MAXVALUE 分区会重写数据；DBA 评估后人工处理（如清理数据或手工重新分区） |
+| 预建项 `skipped`：`当前 TiDB 版本 ... 低于 v7.0，不支持 REORGANIZE PARTITION` | TiDB v6.5 不支持 `REORGANIZE PARTITION`；升级 TiDB 到 v7.0+，或对无 MAXVALUE 的表改用 `ADD PARTITION`/人工预建 |
+| 预建项 `skipped`：`检查 MAXVALUE 分区是否为空失败` / `检查 TiDB 版本失败` | 确认平台账号对业务库有 `SELECT` 权限、TiDB 连接正常；平台在无法确认时会保守跳过预建，过期分区清理不受影响 |
+| 预建项 `skipped`：`生成的分区名 ... 与已有分区重名` / `暂不支持多列 RANGE COLUMNS` | 检查分区命名规则或人工预建；多列 `RANGE COLUMNS(a,b)` 暂不支持自动预建 |
+| 手工执行升级脚本报错 `Duplicate column name` | 目标表已包含该列（可能平台已自动补列），跳过该语句即可 |
 
 日常备份建议：定期备份控制面 schema：
 
@@ -399,8 +423,15 @@ mysqldump -h 192.168.2.1 -P 4704 -u root -p --databases partition_admin > partit
 # 停止
 sudo systemctl stop partition-platform
 # 升级：替换二进制后重启（配置与数据在 TiDB，不会丢失）
-# v1.0.0 → v1.1.0：启动时检查 information_schema 并自动 ALTER TABLE ... ADD COLUMN 补充预建相关列；
-# 如使用最小权限账号（无 ALTER partition_admin 权限），请先由 DBA 执行一次 migrations/upgrade_v1.0.0_to_v1.1.0.sql 后重启
+# v1.0.0 → v1.1.0 升级步骤：
+# 1) 备份控制面库（见第 7 节 mysqldump 示例）
+# 2) 如使用最小权限账号（无 ALTER partition_admin 权限），先由 DBA 执行一次升级脚本：
+#      mysql -h <tidb-host> -P <port> -u root -p < migrations/upgrade_v1.0.0_to_v1.1.0.sql
+#    如账号有 ALTER 权限，可直接启动新版本，平台会查询 information_schema 并自动补列
+# 3) 用 v1.1.0 发布包替换 /opt/partition-platform 下文件（保留 /etc 下 env 配置）
+# 4) 可选：在 env 中新增 APP_NAME（多项目区分）；APP_TIMEZONE 默认 Asia/Shanghai，
+#    如修改需同步调整 TIDB_DSN 的 loc 参数
+# 5) 启动服务并验证 /api/health、页面名称、预建配置项（见 5.4）
 sudo systemctl restart partition-platform
 # 卸载服务（保留 TiDB 中的控制面数据）
 sudo systemctl disable --now partition-platform
@@ -411,5 +442,5 @@ sudo systemctl daemon-reload
 ## 10. 版本与验证记录
 
 - v1.0.0：Go 单体后端 + 内嵌前端；控制面系统表位于 TiDB `partition_admin`；支持配置管理、计划预览、人工确认执行、执行/审计日志、定时任务（dry_run/approve/auto）、RBAC、租约锁与快照防变更。
-- v1.1.0：新增「预建未来分区」：保留策略支持预建粒度与提前预建数量，计划中生成 ADD PARTITION / REORGANIZE PARTITION（拆分空 MAXVALUE 分区）SQL，与清理共用确认、快照校验与定时流程；控制面表新增 `precreate_interval`、`precreate_ahead`、`action` 列（自动升级）。已在 TiDB v8.5.1 验证：日（RANGE COLUMNS）、月（RANGE COLUMNS + 空 MAXVALUE）、月（整型 epoch + 空 MAXVALUE）、周（TO_DAYS）预建执行成功，MAXVALUE 有数据时跳过，确认前元数据变化拒绝执行，v1.0.0 控制面表自动补列。多版本兼容性见 3.4「TiDB 版本兼容性矩阵」（v6.5.12 / v7.1.6 / v7.5.8 / v8.1.2 / v8.5.1 / v8.5.8 / v9.0.0-beta.2 nightly 全部通过）。
+- v1.1.0：新增「预建未来分区」：保留策略支持预建粒度与提前预建数量，计划中生成 ADD PARTITION / REORGANIZE PARTITION（拆分空 MAXVALUE 分区）SQL，与清理共用确认、快照校验与定时流程；控制面表新增 `precreate_interval`、`precreate_ahead`、`action` 列（自动升级）。新增 `APP_NAME`（页面标题/项目名可配置，默认 `TiDB 分区管理平台`）与 `APP_TIMEZONE`（调度与分区边界时区可配置，默认 `Asia/Shanghai`）。已在 TiDB v8.5.1 验证：日（RANGE COLUMNS）、月（RANGE COLUMNS + 空 MAXVALUE）、月（整型 epoch + 空 MAXVALUE）、周（TO_DAYS）预建执行成功，MAXVALUE 有数据时跳过，确认前元数据变化拒绝执行，v1.0.0 控制面表自动补列。多版本兼容性见 3.4「TiDB 版本兼容性矩阵」（v6.5.12 / v7.1.6 / v7.5.8 / v8.1.2 / v8.5.1 / v8.5.8 / v9.0.0-beta.2 nightly 全部通过）。
 - v1.0.0 已在 TiDB v7.1.9（192.168.2.1:4704）完成端到端验证：4 张演示表（日/周/月/整型 epoch）生成并执行 DROP PARTITION 成功；二次预览无过期分区；快照变化拒绝执行；定时三种模式触发成功；`go test ./...` 通过。
