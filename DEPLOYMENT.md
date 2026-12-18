@@ -26,22 +26,13 @@ DEPLOYMENT.md                       # 本文档
 README.md                           # 项目说明
 ```
 
-从旧版本升级的场景另需源码仓库中的升级脚本：
-- `migrations/upgrade_v1.0.0_to_v1.1.0.sql` — 补充 v1.1.0 新增列（无 `ALTER partition_admin` 权限时由 DBA 手工执行）；
-- `migrations/upgrade_v1.1.0_to_v1.2.0.sql` — 创建预创建计划表、为 `execution_log` 增加 `plan_type` 列/索引，并将存量含旧版 add 项的待确认清理计划置为 `expired`。
-
-v1.2.0 相对 v1.1.0 的主要变化：
-- **分区预创建与分区清理完全拆分**：「预创建分区」成为独立菜单页面，不再使用保留策略配置和定时任务；现场勾选数据库 schema（默认全选）、输入目标日期（必须晚于今天），自动扫描所选库下全部 `RANGE` / `RANGE COLUMNS` 时间分区表（忽略 `HASH` / `LIST`），自动识别时间语义与日/周/月/年粒度，补齐缺失分区且不限制数量；
-- 控制面表新增 `partition_precreate_plan`、`partition_precreate_item`，`execution_log` 新增 `plan_type` 字段区分清理（`drop`）与预创建（`precreate`）；旧版含 add 项的待确认清理计划在升级时置为 `expired`，确认执行时也会拒绝；
-- 新增可选环境变量 `PRECREATE_REQUIRE_SECOND_REVIEW`（预创建确认双人复核，默认关闭）；
-- 新增页面切换 loading 遮罩，首次打开「预创建分区」加载大量分区表信息时给出明显提示；
-- 清理配置与清理计划中不再出现预建字段/预建项；定时任务仅执行过期分区清理。
-
-v1.1.0 相对 v1.0.0 的主要变化（保留说明）：
-- 保留策略新增「预建未来分区」（`precreate_interval` / `precreate_ahead`），v1.2.0 已迁移为独立预创建页面；
-- 兼容 TiDB v6.5 ~ v9.0（v6.5 不支持 `REORGANIZE PARTITION`，带 MAXVALUE 的预建自动跳过并提示），详见 3.4 兼容性矩阵；
-- 新增环境变量 `APP_NAME`（多项目部署时区分页面显示名称）与 `APP_TIMEZONE`（可配置调度/分区时区，默认 `Asia/Shanghai`），详见 4.2；
-- 控制面表升级支持启动自动补列，并提供 v1.0.0 → v1.1.0 手工升级脚本，详见第 9 节。
+v1.2.0 功能概览：
+- **分区清理**：在「配置管理」维护表保留策略，在「清理计划」页生成并确认执行 `DROP PARTITION`；支持每日定时任务。
+- **分区预创建（独立功能）**：「预创建分区」为独立菜单页面，不依赖保留策略配置和定时任务；现场勾选数据库 schema（默认全选）、输入目标日期（必须晚于今天），自动扫描所选库下全部 `RANGE` / `RANGE COLUMNS` 时间分区表（忽略 `HASH` / `LIST`），自动识别时间语义与日/周/月/年粒度，补齐缺失分区且不限制数量，人工核对确认后执行 `ADD PARTITION` 或 `REORGANIZE PARTITION`。
+- **控制面表**：`partition_admin` 下包含清理配置/计划、预创建计划、执行日志（`plan_type` 区分 `drop`/`precreate`）、审计日志、调度配置、集群锁与平台用户表。
+- **可选双人复核**：环境变量 `PRECREATE_REQUIRE_SECOND_REVIEW`（默认关闭）。
+- **页面体验**：页面切换时显示 loading 遮罩，首次打开「预创建分区」加载大量分区表信息时有明确提示。
+- **定时任务**：仅执行过期分区清理。
 
 ## 2. 环境要求
 
@@ -63,7 +54,7 @@ v1.1.0 相对 v1.0.0 的主要变化（保留说明）：
 ```sql
 CREATE USER 'partition_mgr'@'%' IDENTIFIED BY 'ChangeMe_StrongPwd';
 
--- 控制面库：读写配置/清理计划/预创建计划/日志/审计/调度/锁/用户表；启动自动建表与升级表结构还需 CREATE、ALTER
+-- 控制面库：读写配置/清理计划/预创建计划/日志/审计/调度/锁/用户表；启动自动建表还需 CREATE、ALTER
 GRANT ALL PRIVILEGES ON `partition_admin`.* TO 'partition_mgr'@'%';
 
 -- 每个需要清理或预创建的业务库：需要 SELECT（读表结构/分区元数据、检查 MAXVALUE 是否为空）、ALTER（DROP / ADD / REORGANIZE PARTITION）与 DROP（删除分区）
@@ -91,7 +82,8 @@ GRANT SELECT ON `information_schema`.* TO 'partition_mgr'@'%';
 - 创建全部控制面表（IF NOT EXISTS）
 - 若 `platform_user` 为空，自动写入 3 个默认账号（见 3.3）
 - 若 `schedule_config` 无记录，自动写入默认定时配置（启用=0，mode=approve，cron=`0 2 * * *`，时区默认 Asia/Shanghai，启动时会同步为 `APP_TIMEZONE` 配置值）
-- 从旧版本升级时，启动会自动创建缺失的新表（`partition_precreate_plan` / `partition_precreate_item`），检查 `information_schema.columns` 对缺失的列执行普通 `ALTER TABLE ... ADD COLUMN`（`precreate_interval`、`precreate_ahead`、`action`、`plan_type`），并对缺失索引执行 `ALTER TABLE ... ADD KEY idx_plan_type_plan (plan_type, plan_id)`。如使用最小权限账号（无 `CREATE/ALTER partition_admin` 权限），请先由 DBA 执行 `migrations/upgrade_v1.0.0_to_v1.1.0.sql` 和/或 `migrations/upgrade_v1.1.0_to_v1.2.0.sql`（见第 9 节）。**注意**：若建索引在 TiDB 上因 fast reorg / 临时空间不足失败，`EnsureSchema` 会使进程退出；可由 DBA 手工执行 `ALTER TABLE partition_admin.execution_log ADD KEY idx_plan_type_plan (plan_type, plan_id)`（必要时临时关闭 dist task / fast reorg）后重启。
+
+如使用最小权限账号（无 `CREATE/ALTER partition_admin` 权限），请先由 DBA 执行 `schema.sql` 或 `init_db.sh` 完成控制面表初始化（见方式 B）。
 
 **方式 B：DBA 预初始化系统表**
 
@@ -112,9 +104,9 @@ mysql -h 192.168.2.1 -P 4704 -u root -p < schema.sql
 | 表名 | 用途 |
 | --- | --- |
 | `platform_user` | 平台登录用户（用户名、bcrypt 密码哈希、角色、启用状态） |
-| `partition_retention_config` | 保留策略配置表（`table_schema`、`table_name`、`partition_retention_days`、`time_kind`、`max_drop_per_run` 等；旧版 `precreate_*` 列保留但清理流程不再使用） |
+| `partition_retention_config` | 保留策略配置表（`table_schema`、`table_name`、`partition_retention_days`、`time_kind`、`max_drop_per_run` 等） |
 | `partition_drop_plan` | 清理计划主表（状态、触发方式、模式、快照哈希、操作人、时间） |
-| `partition_drop_item` | 清理计划明细（截止时间、过期分区列表 JSON、生成 SQL、状态/耗时/错误；旧版计划可能保留 `action=add` 历史项） |
+| `partition_drop_item` | 清理计划明细（截止时间、过期分区列表 JSON、生成 SQL、状态/耗时/错误） |
 | `partition_precreate_plan` | 预创建计划主表（`PCP` 编号、目标日期、选中 schema、快照哈希、状态、生成人/确认人、时间） |
 | `partition_precreate_item` | 预创建计划明细（表名、分区方法、时间语义、粒度、目标日期、待新增分区列表 JSON、SQL、状态/备注/错误/耗时） |
 | `execution_log` | 每条执行 SQL 的日志（`plan_type` 区分 `drop`/`precreate`，SQL 文本、状态、影响分区数、耗时、错误） |
@@ -146,7 +138,7 @@ TIDB_DSN='partition_mgr:ChangeMe_StrongPwd@tcp(192.168.2.1:4704)/?parseTime=true
 
 ### 3.4 业务分区表要求
 
-平台首版支持 `RANGE` / `RANGE COLUMNS` 分区表，且分区边界必须是可识别的时间语义：
+平台支持 `RANGE` / `RANGE COLUMNS` 分区表，且分区边界必须是可识别的时间语义：
 
 | `time_kind` | 说明 |
 | --- | --- |
@@ -169,7 +161,7 @@ TIDB_DSN='partition_mgr:ChangeMe_StrongPwd@tcp(192.168.2.1:4704)/?parseTime=true
 - 生成待确认计划（`PCP` 编号）→ 人工核对每张表新增分区范围与 SQL → 确认执行；也可取消计划。确认时按计划冻结的目标日期重新读取元数据并比对快照，元数据变化则计划置 `expired`；执行前获取 `cluster_ddl` 锁，与清理任务互斥。
 - 可选双人复核：设置环境变量 `PRECREATE_REQUIRE_SECOND_REVIEW=true`（或 `1`/`yes`）后，确认执行人不能与计划生成人相同。
 - 审计动作为 `precreate_*`；执行日志通过 `execution_log.plan_type='precreate'` 区分，页面「执行日志」可按类型筛选。
-- 定时任务仅触发过期分区清理，不再包含预建项；旧版含 add 项的待确认清理计划在升级脚本中置为 `expired`，确认执行时也会拒绝。
+- 定时任务仅触发过期分区清理，不包含预创建。
 
 | 表的现状 | 生成的 SQL | 说明 |
 | --- | --- | --- |
@@ -186,9 +178,9 @@ TIDB_DSN='partition_mgr:ChangeMe_StrongPwd@tcp(192.168.2.1:4704)/?parseTime=true
 - 检查 MAXVALUE 分区是否为空失败（如缺少 `SELECT` 权限、超时）时，该表标记 `skipped` 并给出原因，不影响其他表。
 - 预创建执行需要业务库的 `ALTER` 权限，检查 MAXVALUE 是否为空需要 `SELECT` 权限（见 3.1 示例）；预创建页面扫描 schema 也依赖账号对业务库的 `SELECT` 权限。
 
-#### TiDB 版本兼容性矩阵（v1.1.0）
+#### TiDB 版本兼容性矩阵
 
-使用 `scripts/compat_matrix.py` 在各版本 unistore 单机 tidb-server 上执行同一套端到端用例：v1.0.0 控制面表升级（启动自动补列、重复启动幂等）、日/周/月粒度与 datetime / epoch 秒 / epoch 毫秒 / YYYYMMDD / TO_DAYS 边界的预建、ADD PARTITION、REORGANIZE 拆分空 MAXVALUE、MAXVALUE 有数据跳过、过期分区清理、执行后再次预览为 noop、预览后元数据变化（清理项变化整单失效 / 仅预建项变化只跳过预建）。
+使用 `scripts/compat_matrix.py` 在各版本 unistore 单机 tidb-server 上执行端到端用例：日/周/月粒度与 datetime / epoch 秒 / epoch 毫秒 / YYYYMMDD / TO_DAYS 边界的预创建、ADD PARTITION、REORGANIZE 拆分空 MAXVALUE、MAXVALUE 有数据跳过、过期分区清理、执行后再次预览为 noop、预览后元数据变化（清理项变化整单失效 / 仅预创建项变化只跳过预创建）。
 
 | TiDB 版本 | 结果 | 说明 |
 | --- | --- | --- |
@@ -201,9 +193,7 @@ TIDB_DSN='partition_mgr:ChangeMe_StrongPwd@tcp(192.168.2.1:4704)/?parseTime=true
 | v9.0.0-beta.2（nightly） | 通过 | 全部功能 |
 
 - 各版本均不存在 `tidb_enable_reorganize_partition` 之类的开关，REORGANIZE PARTITION 在 v7.0+ 默认可用。
-- 控制面升级不依赖 `ADD COLUMN IF NOT EXISTS`：启动时查询 `information_schema.columns/statistics`，缺列/缺索引时才执行普通 `ALTER TABLE ... ADD COLUMN/ADD KEY`；DBA 手工升级请执行 `migrations/upgrade_v1.0.0_to_v1.1.0.sql` 与 `migrations/upgrade_v1.1.0_to_v1.2.0.sql`（已存在列/索引时跳过对应语句），`schema.sql` 仅用于全新初始化。
 - 矩阵基于 unistore 单机模式验证 SQL/DDL 语义兼容性；生产（PD + TiKV 集群）上 DDL 为异步执行，建议上线前在预发集群再走一遍预览 → 确认流程。
-- 复现：`OLD_BIN=<v1.0.0 二进制> NEW_BIN=<当前二进制> python3 scripts/compat_matrix.py v6.5.12 v7.1.6 v7.5.8 v8.1.2 v8.5.8`（需先 `tiup install tidb:<版本>`，依赖 pymysql）。
 
 TiDB 建分区表注意：主键/唯一索引必须包含分区列（否则报错 1503/8264）。示例：
 
@@ -298,7 +288,7 @@ sudo chmod 600 /etc/partition-platform/partition-platform.env
 
 ### 4.3 初始化系统表
 
-- 如果使用 root 或具备建库权限的账号：首次启动会自动建库建表并写入默认用户，可跳过本步。
+- 如果使用对 `partition_admin` 有建库/建表权限的账号：首次启动会自动建库建表并写入默认用户，可跳过本步。
 - 如果使用最小权限账号：先用 DBA/root 执行 `init_db.sh` 或 `schema.sql`（见 3.2），确保 `partition_admin` 下所有表已创建。
 
 ### 4.4 安装并启动 systemd 服务
@@ -412,7 +402,7 @@ curl -s -b /tmp/pp.cookies -X POST http://127.0.0.1:18080/api/precreate/plans/{p
 | 现象 | 排查/处理 |
 | --- | --- |
 | 服务启动失败或反复重启 | `journalctl -u partition-platform -n 200`；重点检查 `TIDB_DSN` 网络连通性、账号密码、TiDB 端口 |
-| 启动失败，日志含 `ensure schema failed` / `升级控制面` | 新版本启动会自动建表、补列和建索引；确认账号对 `partition_admin` 有 CREATE/ALTER 权限。若为建索引 `idx_plan_type_plan` 失败（如 TiDB fast reorg / 临时空间不足），由 DBA 手工执行 `ALTER TABLE partition_admin.execution_log ADD KEY idx_plan_type_plan (plan_type, plan_id)` 后重启，或执行 `migrations/upgrade_v1.1.0_to_v1.2.0.sql` |
+| 启动失败，日志含 `ensure schema failed` | 控制面表初始化或访问失败：确认 TiDB 连通、账号密码正确，且 `partition_admin` 权限满足 3.1 要求；或由 DBA 先执行 `schema.sql`/`init_db.sh` 初始化后重启 |
 | `/api/health` 无响应 | `systemctl status partition-platform`、`ss -lntp | grep 18080`；确认 `ADDR` 未被占用 |
 | 无法登录/重启后需重新登录 | 默认账号密码是否改过；未设置 `SESSION_SECRET` 时重启会失效旧会话 |
 | 新增配置提示「表不存在/不是分区表/不支持的分区类型」 | 用 `SHOW CREATE TABLE db.t` 核对表名、是否为 RANGE/RANGE COLUMNS 分区；确认 TiDB 账号有该库 SELECT 权限 |
@@ -431,8 +421,6 @@ curl -s -b /tmp/pp.cookies -X POST http://127.0.0.1:18080/api/precreate/plans/{p
 | 预创建项 `skipped`：`检查 MAXVALUE 分区是否为空失败` / `检查 TiDB 版本失败` | 确认平台账号对业务库有 `SELECT` 权限、TiDB 连接正常；平台在无法确认时会保守跳过该表 |
 | 预创建项 `skipped`：`生成的分区名 ... 与已有分区重名` / `暂不支持多列 RANGE COLUMNS` / 无法识别粒度 | 检查分区命名规则或人工预建；多列 `RANGE COLUMNS(a,b)` 暂不支持自动预创建 |
 | 预创建页面提示「目标日期必须晚于今天」 | 目标日期需为 `YYYY-MM-DD` 且晚于当前日期（按 `APP_TIMEZONE` 计算） |
-| 清理计划确认提示「该计划包含旧版预创建项」 | 旧版待确认清理计划仍含 `add` 项，已被置为 `expired`/拒绝执行；重新生成清理计划即可 |
-| 手工执行升级脚本报错 `Duplicate column name` / `Duplicate key name` | 目标列/索引已存在（可能平台已自动升级成功），跳过对应语句即可；升级脚本可重复执行（含条件判断的语句除外） |
 
 日常备份建议：定期备份控制面 schema：
 
@@ -449,30 +437,12 @@ mysqldump -h 192.168.2.1 -P 4704 -u root -p --databases partition_admin > partit
 - `DROP PARTITION` 删除的数据不可恢复：坚持先预览分区范围与 SQL、人工确认；生产初期建议使用 `dry_run` / `approve` 模式，验证稳定后再评估 `auto`。
 - 平台配置变更、计划生成/确认/取消、调度变更均有审计日志，建议随控制面库一并备份。
 
-## 9. 停止/升级/卸载
+## 9. 停止/卸载
 
 ```bash
-# 停止
+# 停止服务
 sudo systemctl stop partition-platform
-# 升级：替换二进制后重启（配置与数据在 TiDB，不会丢失）
-# v1.1.0 → v1.2.0 升级步骤（预创建拆分）：
-# 1) 备份控制面库
-# 2) 如使用最小权限账号（无 ALTER partition_admin 权限），先执行：
-#      mysql -h <tidb-host> -P <port> -u root -p < migrations/upgrade_v1.1.0_to_v1.2.0.sql
-#    脚本会创建 partition_precreate_plan/item、为 execution_log 增加 plan_type，并将存量含 add 项的待确认清理计划置为 expired
-# 3) 用 v1.2.0 发布包替换 /opt/partition-platform 下文件（保留 /etc 下 env 配置）；可同步新增可选配置
-#      PRECREATE_REQUIRE_SECOND_REVIEW=false（设为 true 开启预创建双人复核）
-# 4) 重启并验证 /api/health、「预创建分区」页面可加载 schema 列表，清理配置与清理计划中不再出现预建项
-#
-# v1.0.0 → v1.1.0 升级步骤：
-# 1) 备份控制面库（见第 7 节 mysqldump 示例）
-# 2) 如使用最小权限账号（无 ALTER partition_admin 权限），先由 DBA 执行一次升级脚本：
-#      mysql -h <tidb-host> -P <port> -u root -p < migrations/upgrade_v1.0.0_to_v1.1.0.sql
-#    如账号有 ALTER 权限，可直接启动新版本，平台会查询 information_schema 并自动补列
-# 3) 用 v1.1.0 发布包替换 /opt/partition-platform 下文件（保留 /etc 下 env 配置）
-# 4) 可选：在 env 中新增 APP_NAME（多项目区分）；APP_TIMEZONE 默认 Asia/Shanghai，
-#    如修改需同步调整 TIDB_DSN 的 loc 参数
-# 5) 启动服务并验证 /api/health、页面名称、预建配置项（见 5.4）
+# 重启服务（修改配置后）
 sudo systemctl restart partition-platform
 # 卸载服务（保留 TiDB 中的控制面数据）
 sudo systemctl disable --now partition-platform
@@ -482,7 +452,6 @@ sudo systemctl daemon-reload
 
 ## 10. 版本与验证记录
 
-- v1.0.0：Go 单体后端 + 内嵌前端；控制面系统表位于 TiDB `partition_admin`；支持配置管理、计划预览、人工确认执行、执行/审计日志、定时任务（dry_run/approve/auto）、RBAC、租约锁与快照防变更。
-- v1.1.0：新增「预建未来分区」：保留策略支持预建粒度与提前预建数量，计划中生成 ADD PARTITION / REORGANIZE PARTITION（拆分空 MAXVALUE 分区）SQL，与清理共用确认、快照校验与定时流程；控制面表新增 `precreate_interval`、`precreate_ahead`、`action` 列（自动升级）。新增 `APP_NAME`（页面标题/项目名可配置，默认 `TiDB 分区管理平台`）与 `APP_TIMEZONE`（调度与分区边界时区可配置，默认 `Asia/Shanghai`）。已在 TiDB v8.5.1 验证：日（RANGE COLUMNS）、月（RANGE COLUMNS + 空 MAXVALUE）、月（整型 epoch + 空 MAXVALUE）、周（TO_DAYS）预建执行成功，MAXVALUE 有数据时跳过，确认前元数据变化拒绝执行，v1.0.0 控制面表自动补列。多版本兼容性见 3.4「TiDB 版本兼容性矩阵」（v6.5.12 / v7.1.6 / v7.5.8 / v8.1.2 / v8.5.1 / v8.5.8 / v9.0.0-beta.2 nightly 全部通过）。
-- v1.0.0 已在 TiDB v7.1.9（192.168.2.1:4704）完成端到端验证：4 张演示表（日/周/月/整型 epoch）生成并执行 DROP PARTITION 成功；二次预览无过期分区；快照变化拒绝执行；定时三种模式触发成功；`go test ./...` 通过。
-- v1.2.0：分区预创建与分区清理完全拆分——新增独立「预创建分区」页面/API，现场选择数据库与目标日期，自动扫描 RANGE / RANGE COLUMNS 时间分区表并识别日/周/月/年粒度，不限制预创建分区数量；控制面新增 `partition_precreate_plan` / `partition_precreate_item` 表与 `execution_log.plan_type` 字段/索引，提供 `migrations/upgrade_v1.1.0_to_v1.2.0.sql`；新增可选双人复核 `PRECREATE_REQUIRE_SECOND_REVIEW`；清理配置/计划移除预建字段与预建项，定时任务仅清理；新增页面切换 loading 遮罩与「预创建分区」库表清单展开/收起。`go test ./...`、`go vet ./...`、`go build`、`node --check web/app.js` 全部通过。
+- v1.2.0：分区清理与分区预创建为两个独立功能。清理读取保留策略配置，生成并人工确认执行 `DROP PARTITION`，支持定时任务；预创建使用独立「预创建分区」页面，现场选择数据库与目标日期，自动扫描 RANGE / RANGE COLUMNS 时间分区表并识别日/周/月/年粒度，不限制预创建分区数量，人工确认后执行 `ADD PARTITION` / `REORGANIZE PARTITION`（拆分空 MAXVALUE 分区，TiDB v7.0+）。控制面包含清理/预创建/日志/审计/调度/锁/用户表，`execution_log.plan_type` 区分 `drop`/`precreate`；支持可选双人复核 `PRECREATE_REQUIRE_SECOND_REVIEW`；页面切换显示 loading 遮罩，「预创建分区」支持库表清单展开/收起。TiDB 兼容性覆盖 v6.5.12 / v7.1.6 / v7.5.8 / v8.1.2 / v8.5.1 / v8.5.8 / v9.0.0-beta.2（v6.5 不支持 `REORGANIZE PARTITION`，相关表自动跳过并提示），详见 3.4 兼容性矩阵。
+- 已在 TiDB v7.1.9（192.168.2.1:4704）完成端到端验证：4 张演示表（日/周/月/整型 epoch）生成并执行 `DROP PARTITION` 成功；二次预览无过期分区；快照变化拒绝执行；定时三种模式触发成功。
+- `go test ./...`、`go vet ./...`、`go build`、`node --check web/app.js` 全部通过。
