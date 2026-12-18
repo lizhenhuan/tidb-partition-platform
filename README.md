@@ -42,6 +42,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o par
 - 环境变量：
   - `TIDB_DSN`：默认 `root:root@tcp(192.168.2.1:4704)/?parseTime=true&loc=Asia%2FShanghai&timeout=5s&readTimeout=60s&writeTimeout=60s`
   - `ADDR`：默认 `:8080`（启动脚本里为 `:18080`）
+  - `APP_NAME`：页面左上角与浏览器标题显示的项目名称，不配置时默认 `TiDB 分区管理平台`
   - `SESSION_SECRET`：不配置时启动随机生成（重启后需重新登录）
 
 ## 初始账号（存储在 `partition_admin.platform_user`，密码 bcrypt 哈希）

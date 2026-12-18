@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -28,20 +29,27 @@ import (
 var identRe = regexp.MustCompile(`^[A-Za-z0-9_$]{1,64}$`)
 
 type Server struct {
-	svc    *service.Service
-	store  *store.Store
-	sched  *scheduler.Scheduler
-	log    *slog.Logger
-	loc    *time.Location
-	secret []byte
+	svc     *service.Service
+	store   *store.Store
+	sched   *scheduler.Scheduler
+	log     *slog.Logger
+	loc     *time.Location
+	secret  []byte
+	appName string
 }
+
+const defaultAppName = "TiDB 分区管理平台"
 
 func NewServer(svc *service.Service, st *store.Store, sc *scheduler.Scheduler, log *slog.Logger, loc *time.Location) *Server {
 	secret := []byte(os.Getenv("SESSION_SECRET"))
 	if len(secret) == 0 {
 		secret = randomSecret()
 	}
-	return &Server{svc: svc, store: st, sched: sc, log: log, loc: loc, secret: secret}
+	appName := strings.TrimSpace(os.Getenv("APP_NAME"))
+	if appName == "" {
+		appName = defaultAppName
+	}
+	return &Server{svc: svc, store: st, sched: sc, log: log, loc: loc, secret: secret, appName: appName}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -119,9 +127,23 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/meta/partitions", s.auth("viewer", s.metaPartitions))
 
+	mux.HandleFunc("GET /{$}", s.index)
+	mux.HandleFunc("GET /index.html", s.index)
 	fileServer := http.FileServer(http.FS(web.FS))
 	mux.Handle("GET /", fileServer)
 	return mux
+}
+
+func (s *Server) index(w http.ResponseWriter, r *http.Request) {
+	raw, err := web.FS.ReadFile("index.html")
+	if err != nil {
+		http.Error(w, "index unavailable", http.StatusInternalServerError)
+		return
+	}
+	page := strings.ReplaceAll(string(raw), "{{APP_NAME}}", html.EscapeString(s.appName))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, page)
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {

@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>TiDB 分区清理平台</title>
+  <title>{{APP_NAME}}</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <div id="login-view" class="login-wrap hidden">
     <div class="login-card">
-      <div class="brand-lg">TiDB 分区清理平台</div>
+      <div class="brand-lg">{{APP_NAME}}</div>
       <p class="muted login-sub">历史分区自动清理 · 人工确认执行 · 全链路 SQL 日志</p>
       <form id="login-form">
         <label class="field">用户名
@@ -29,7 +29,7 @@
 
   <div id="app-view" class="app hidden">
     <aside class="sidebar">
-      <div class="brand"><span class="brand-dot"></span>TiDB 分区清理</div>
+      <div class="brand"><span class="brand-dot"></span>{{APP_NAME}}</div>
       <nav id="nav">
         <button data-view="overview" class="nav-item">总览</button>
         <button data-view="configs" class="nav-item">配置管理</button>

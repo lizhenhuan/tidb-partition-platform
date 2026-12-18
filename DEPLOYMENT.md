@@ -217,6 +217,7 @@ sudo chmod 600 /etc/partition-platform/partition-platform.env
 | --- | --- | --- |
 | `TIDB_DSN` | 是 | TiDB 连接串，格式 `user:password@tcp(host:port)/?parseTime=true&loc=Asia%2FShanghai&timeout=5s&readTimeout=60s&writeTimeout=60s`。**必须保留 `parseTime=true&loc=Asia%2FShanghai`**；程序默认值指向演示地址 192.168.2.1，客户环境必须覆盖 |
 | `ADDR` | 否 | 监听地址，默认 `:8080`；发布包样例为 `:18080` |
+| `APP_NAME` | 否 | 页面左上角与浏览器标题显示的项目名称，默认 `TiDB 分区管理平台`；多项目部署时按项目分别配置，如 `TiDB 分区管理平台-项目一` |
 | `SESSION_SECRET` | 建议 | 登录 Cookie HMAC 签名密钥；建议 32 位以上随机串。不设置则每次启动随机生成，重启后需重新登录 |
 
 生成随机密钥示例：`openssl rand -hex 32`。
