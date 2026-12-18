@@ -594,6 +594,12 @@ func (s *Store) GetSchedule(ctx context.Context) (*model.ScheduleConfig, error) 
 	return sc, nil
 }
 
+func (s *Store) SetScheduleTimezone(ctx context.Context, timezone string) error {
+	_, err := s.DB.ExecContext(ctx,
+		`UPDATE partition_admin.schedule_config SET timezone = ? WHERE id = 1`, timezone)
+	return err
+}
+
 func (s *Store) UpdateSchedule(ctx context.Context, sc *model.ScheduleConfig, operator string) error {
 	enabled := 0
 	if sc.Enabled {

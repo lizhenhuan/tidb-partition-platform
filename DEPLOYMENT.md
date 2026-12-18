@@ -33,7 +33,7 @@ README.md                           # 项目说明
 | 操作系统 | Linux x86_64（amd64）或 Linux arm64；也提供 macOS 本地开发二进制 |
 | TiDB | v7.1+（已在 v7.1.9 / Core v8.5.5 验证），标准 MySQL 协议端口可达 |
 | 网络 | 平台服务器能访问 TiDB 端口（示例 4704，默认 4000）；用户浏览器能访问平台端口 18080 |
-| 时区 | 平台内部固定按 `Asia/Shanghai` 计算分区边界；建议 TiDB 集群时区也为 Asia/Shanghai |
+| 时区 | 平台内部按 `APP_TIMEZONE`（默认 `Asia/Shanghai`）计算分区边界；建议 TiDB 集群时区与之一致 |
 | 外部依赖 | 后端无其他依赖；`mysql` 客户端仅在手动建表/导入演示数据时需要 |
 | 资源 | 1C / 256MB 内存即可；主要消耗取决于 TiDB 元数据查询与 DDL |
 
@@ -73,7 +73,7 @@ GRANT SELECT ON `information_schema`.* TO 'partition_mgr'@'%';
 - `CREATE DATABASE IF NOT EXISTS partition_admin`
 - 创建全部控制面表（IF NOT EXISTS）
 - 若 `platform_user` 为空，自动写入 3 个默认账号（见 3.3）
-- 若 `schedule_config` 无记录，自动写入默认定时配置（启用=0，mode=approve，cron=`0 2 * * *`，时区 Asia/Shanghai）
+- 若 `schedule_config` 无记录，自动写入默认定时配置（启用=0，mode=approve，cron=`0 2 * * *`，时区默认 Asia/Shanghai，启动时会同步为 `APP_TIMEZONE` 配置值）
 
 **方式 B：DBA 预初始化系统表**
 
@@ -255,9 +255,10 @@ sudo chmod 600 /etc/partition-platform/partition-platform.env
 
 | 变量 | 必填 | 说明 |
 | --- | --- | --- |
-| `TIDB_DSN` | 是 | TiDB 连接串，格式 `user:password@tcp(host:port)/?parseTime=true&loc=Asia%2FShanghai&timeout=5s&readTimeout=60s&writeTimeout=60s`。**必须保留 `parseTime=true&loc=Asia%2FShanghai`**；程序默认值指向演示地址 192.168.2.1，客户环境必须覆盖 |
+| `TIDB_DSN` | 是 | TiDB 连接串，格式 `user:password@tcp(host:port)/?parseTime=true&loc=Asia%2FShanghai&timeout=5s&readTimeout=60s&writeTimeout=60s`。**必须保留 `parseTime=true`，且 `loc` 需与 `APP_TIMEZONE` 一致**；程序默认值指向演示地址 192.168.2.1，客户环境必须覆盖 |
 | `ADDR` | 否 | 监听地址，默认 `:8080`；发布包样例为 `:18080` |
 | `APP_NAME` | 否 | 页面左上角与浏览器标题显示的项目名称，默认 `TiDB 分区管理平台`；多项目部署时按项目分别配置，如 `TiDB 分区管理平台-项目一` |
+| `APP_TIMEZONE` | 否 | 调度与分区边界计算使用的时区（IANA 时区名称），默认 `Asia/Shanghai`；多项目部署时按项目配置，如 `America/New_York`（需同时将 `TIDB_DSN` 中 `loc` 改为对应 URL 编码值 `America%2FNew_York`） |
 | `SESSION_SECRET` | 建议 | 登录 Cookie HMAC 签名密钥；建议 32 位以上随机串。不设置则每次启动随机生成，重启后需重新登录 |
 
 生成随机密钥示例：`openssl rand -hex 32`。
@@ -347,11 +348,11 @@ curl -s -b /tmp/pp.cookies http://127.0.0.1:18080/api/plans/{plan_id}/logs
 2. 点击「生成清理计划」→ 在「清理计划」页检查每张表的截止时间、过期分区名与上下界、预估行数及生成的 SQL。
 3. 点击「确认执行」→ 二次确认后执行；结果状态应为 `success`，每张表显示耗时；「执行日志」可看到每张表完整 SQL 记录。
 4. 再次生成计划应显示「无需清理/无过期分区」（演示预期：db1 保留约 180~181 天，db2 保留约 5 个完整周即 30~35 天，db3/db4 保留 7 个月即 180~210 天；`pmax` 永不删除）。
-5. 「定时任务」页可修改 cron（默认 `0 2 * * *`，Asia/Shanghai）、模式（dry_run / approve / auto）、启停，并可点击「立即触发一次」验证。
+5. 「定时任务」页可修改 cron（默认 `0 2 * * *`，时区由 `APP_TIMEZONE` 配置）、模式（dry_run / approve / auto）、启停，并可点击「立即触发一次」验证。
 
 ## 6. 定时任务与日志说明
 
-- 调度时区固定 `Asia/Shanghai`；默认每天 02:00 执行，初始为**停用**状态，需在页面启用。
+- 调度时区由 `APP_TIMEZONE` 配置（默认 `Asia/Shanghai`）；默认每天 02:00 执行，初始为**停用**状态，需在页面启用。
 - 模式：
   - `dry_run`：只生成计划并记录 `execution_log`（状态 dry_run）与 JSON 日志中的 SQL，不执行 DDL；
   - `approve`：生成待确认计划，人工在页面确认后执行；
@@ -375,7 +376,7 @@ curl -s -b /tmp/pp.cookies http://127.0.0.1:18080/api/plans/{plan_id}/logs
 | 确认执行提示「已有清理任务正在执行」 | 另一计划或定时任务正在执行；等待其完成。若异常退出，`cluster_lock` 中租约最多 120 秒后自动失效 |
 | 执行失败 `Error 1142 / command denied` | 平台 TiDB 账号缺少目标库 `ALTER/DROP` 权限，重新授权 |
 | 定时任务未触发 | 「定时任务」页确认已启用、cron 表达式为 5 段（分 时 日 月 周）、查看 `next_run` 和 `journalctl` 中 `scheduled run triggered` |
-| 分区边界/时间显示时区不对 | 平台固定 Asia/Shanghai；请确认服务器与 TiDB 时区设置一致，DSN 中保留 `loc=Asia%2FShanghai` |
+| 分区边界/时间显示时区不对 | 平台时区由 `APP_TIMEZONE` 决定（默认 `Asia/Shanghai`）；请确认服务器、TiDB 时区以及 `TIDB_DSN` 中的 `loc` 参数与之一致 |
 
 日常备份建议：定期备份控制面 schema：
 

@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	_ "github.com/go-sql-driver/mysql"
 	"golang.org/x/crypto/bcrypt"
@@ -21,7 +24,11 @@ import (
 	"partition-platform/internal/store"
 )
 
-const defaultDSN = "root:root@tcp(192.168.2.1:4704)/?parseTime=true&loc=Asia%2FShanghai&timeout=5s&readTimeout=60s&writeTimeout=60s"
+const defaultTimezone = "Asia/Shanghai"
+
+func defaultDSN(timezone string) string {
+	return "root:root@tcp(192.168.2.1:4704)/?parseTime=true&loc=" + url.QueryEscape(timezone) + "&timeout=5s&readTimeout=60s&writeTimeout=60s"
+}
 
 type statusRecorder struct {
 	http.ResponseWriter
@@ -51,13 +58,13 @@ func envOr(key, def string) string {
 	return def
 }
 
-func runResetPassword(log *slog.Logger, loc *time.Location, args []string) {
+func runResetPassword(log *slog.Logger, loc *time.Location, dsnDefault string, args []string) {
 	if len(args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: partition-platform reset-password <username> <new-password>")
 		os.Exit(2)
 	}
 	username, password := args[0], args[1]
-	db, err := sql.Open("mysql", envOr("TIDB_DSN", defaultDSN))
+	db, err := sql.Open("mysql", envOr("TIDB_DSN", dsnDefault))
 	if err != nil {
 		log.Error("open db failed", "error", err)
 		os.Exit(1)
@@ -90,17 +97,19 @@ func runResetPassword(log *slog.Logger, loc *time.Location, args []string) {
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	loc, err := time.LoadLocation("Asia/Shanghai")
+	timezone := strings.TrimSpace(envOr("APP_TIMEZONE", defaultTimezone))
+	loc, err := time.LoadLocation(timezone)
 	if err != nil {
-		log.Error("load location failed", "error", err)
+		log.Error("invalid APP_TIMEZONE", "timezone", timezone, "error", err)
 		os.Exit(1)
 	}
+	dsnDefault := defaultDSN(timezone)
 	if len(os.Args) > 1 && os.Args[1] == "reset-password" {
-		runResetPassword(log, loc, os.Args[2:])
+		runResetPassword(log, loc, dsnDefault, os.Args[2:])
 		return
 	}
 
-	dsn := envOr("TIDB_DSN", defaultDSN)
+	dsn := envOr("TIDB_DSN", dsnDefault)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		log.Error("open db failed", "error", err)
@@ -149,7 +158,7 @@ func main() {
 	}
 
 	go func() {
-		log.Info("server started", "addr", addr)
+		log.Info("server started", "addr", addr, "timezone", timezone)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("server error", "error", err)
 			os.Exit(1)

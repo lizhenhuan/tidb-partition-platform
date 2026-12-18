@@ -548,7 +548,7 @@ func (s *Server) updateSchedule(w http.ResponseWriter, r *http.Request, u *Claim
 		}
 		cur.Mode = req.Mode
 	}
-	cur.Timezone = "Asia/Shanghai"
+	cur.Timezone = s.loc.String()
 	if req.Enabled != nil {
 		cur.Enabled = *req.Enabled
 	}

@@ -595,11 +595,11 @@ async function renderSchedule() {
         <div class="field-row">
           <label class="field">Cron 表达式（分 时 日 月 周）
             <input id="s-cron" value="${esc(sc.cron_expr)}" ${op ? '' : 'disabled'} placeholder="0 2 * * *" />
-            <div class="help-text">默认每天 02:00 执行（Asia/Shanghai），例如 <span class="mono">0 2 * * *</span></div>
+            <div class="help-text">默认每天 02:00 执行（${esc(sc.timezone)}），例如 <span class="mono">0 2 * * *</span></div>
           </label>
           <label class="field">时区
-            <input value="Asia/Shanghai" disabled />
-            <div class="help-text">固定使用上海时区</div>
+            <input value="${esc(sc.timezone)}" disabled />
+            <div class="help-text">由部署环境变量 APP_TIMEZONE 配置（默认 Asia/Shanghai）</div>
           </label>
         </div>
         <label class="field">执行模式
