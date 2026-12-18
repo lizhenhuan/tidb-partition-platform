@@ -3,6 +3,8 @@ package tidbmeta
 import (
 	"context"
 	"database/sql"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -30,6 +32,67 @@ type TableMeta struct {
 	Expression  string
 	Columns     map[string]ColumnMeta
 	Partitions  []PartitionMeta
+	// MaxValueChecked/MaxValueHasRows 由 CheckMaxValue 填充，用于判断能否安全拆分 MAXVALUE 分区
+	MaxValueChecked bool
+	MaxValueHasRows bool
+	// MaxValueErr 记录探测失败原因；探测失败只影响预建项，不影响清理项
+	MaxValueErr string
+	// ReorganizeUnsupported 为 true 表示当前 TiDB 版本（< v7.0）不支持 REORGANIZE PARTITION
+	ReorganizeUnsupported bool
+	ServerVersion         string
+}
+
+var tidbVerRe = regexp.MustCompile(`TiDB-v(\d+)\.`)
+
+// ReorganizeSupported reports whether the connected TiDB supports ALTER TABLE ... REORGANIZE PARTITION
+// (introduced in v7.0). Unknown version strings are treated as supported.
+func ReorganizeSupported(ctx context.Context, db *sql.DB) (bool, string, error) {
+	var v string
+	if err := db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&v); err != nil {
+		return true, "", err
+	}
+	m := tidbVerRe.FindStringSubmatch(v)
+	if m == nil {
+		return true, v, nil
+	}
+	major, err := strconv.Atoi(m[1])
+	if err != nil {
+		return true, v, nil
+	}
+	return major >= 7, v, nil
+}
+
+func quoteIdent(s string) string {
+	return "`" + strings.ReplaceAll(s, "`", "``") + "`"
+}
+
+// CheckMaxValue probes whether the trailing MAXVALUE partition (if any) holds rows.
+func CheckMaxValue(ctx context.Context, db *sql.DB, m *TableMeta) error {
+	if m == nil || len(m.Partitions) == 0 {
+		return nil
+	}
+	last := m.Partitions[0]
+	for _, p := range m.Partitions {
+		if p.Ordinal > last.Ordinal {
+			last = p
+		}
+	}
+	if !strings.EqualFold(strings.TrimSpace(last.Description), "MAXVALUE") {
+		return nil
+	}
+	var one int
+	err := db.QueryRowContext(ctx, "SELECT 1 FROM "+quoteIdent(m.Schema)+"."+quoteIdent(m.Table)+
+		" PARTITION ("+quoteIdent(last.Name)+") LIMIT 1").Scan(&one)
+	switch {
+	case err == sql.ErrNoRows:
+		m.MaxValueHasRows = false
+	case err != nil:
+		return err
+	default:
+		m.MaxValueHasRows = true
+	}
+	m.MaxValueChecked = true
+	return nil
 }
 
 func Load(ctx context.Context, db *sql.DB, schema, table string) (*TableMeta, error) {

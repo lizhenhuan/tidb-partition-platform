@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"partition-platform/internal/model"
+	"partition-platform/internal/planner"
 	"partition-platform/internal/scheduler"
 	"partition-platform/internal/service"
 	"partition-platform/internal/store"
@@ -209,6 +210,8 @@ type configRequest struct {
 	TimeKind               string `json:"time_kind"`
 	Enabled                *bool  `json:"enabled"`
 	MaxDropPerRun          int    `json:"max_drop_per_run"`
+	PrecreateInterval      string `json:"precreate_interval"`
+	PrecreateAhead         int    `json:"precreate_ahead"`
 	Remark                 string `json:"remark"`
 }
 
@@ -236,6 +239,18 @@ func (s *Server) validateConfigReq(r *http.Request, req *configRequest) error {
 	}
 	if req.MaxDropPerRun < 1 || req.MaxDropPerRun > 10000 {
 		return errors.New("单次最大删除分区数必须在 1~10000 之间")
+	}
+	req.PrecreateInterval = strings.ToLower(strings.TrimSpace(req.PrecreateInterval))
+	if !planner.ValidInterval(req.PrecreateInterval) {
+		return fmt.Errorf("不支持的预建粒度: %s（可选 auto/day/week/month，留空表示关闭）", req.PrecreateInterval)
+	}
+	if req.PrecreateAhead < 0 || req.PrecreateAhead > 366 {
+		return errors.New("提前预建分区数必须在 0~366 之间")
+	}
+	if req.PrecreateInterval == "" {
+		req.PrecreateAhead = 0
+	} else if req.PrecreateAhead == 0 {
+		return errors.New("已选择预建粒度时，提前预建分区数必须大于 0")
 	}
 	if _, err := s.svc.ValidateTable(r.Context(), req.TableSchema, req.TableName); err != nil {
 		return err
@@ -273,6 +288,7 @@ func (s *Server) createConfig(w http.ResponseWriter, r *http.Request, u *Claims)
 		ClusterID: "default", TableSchema: req.TableSchema, TableName: req.TableName,
 		RetentionDays: req.PartitionRetentionDays, TimeKind: req.TimeKind, Enabled: enabled,
 		MaxDropPerRun: req.MaxDropPerRun, Remark: strings.TrimSpace(req.Remark),
+		PrecreateInterval: req.PrecreateInterval, PrecreateAhead: req.PrecreateAhead,
 		CreatedBy: u.Username, UpdatedBy: u.Username,
 	}
 	if err := s.store.CreateConfig(r.Context(), cfg); err != nil {
@@ -313,6 +329,8 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request, u *Claims)
 	existing.RetentionDays = req.PartitionRetentionDays
 	existing.TimeKind = req.TimeKind
 	existing.MaxDropPerRun = req.MaxDropPerRun
+	existing.PrecreateInterval = req.PrecreateInterval
+	existing.PrecreateAhead = req.PrecreateAhead
 	existing.Remark = strings.TrimSpace(req.Remark)
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled

@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS partition_admin.partition_retention_config (
   time_kind VARCHAR(32) NOT NULL DEFAULT 'auto',
   enabled TINYINT(1) NOT NULL DEFAULT 1,
   max_drop_per_run INT NOT NULL DEFAULT 100,
+  precreate_interval VARCHAR(16) NOT NULL DEFAULT '',
+  precreate_ahead INT NOT NULL DEFAULT 0,
   remark VARCHAR(255) NOT NULL DEFAULT '',
   version INT NOT NULL DEFAULT 1,
   created_by VARCHAR(64) NOT NULL DEFAULT '',
@@ -49,6 +51,7 @@ CREATE TABLE IF NOT EXISTS partition_admin.partition_drop_plan (
 CREATE TABLE IF NOT EXISTS partition_admin.partition_drop_item (
   id BIGINT PRIMARY KEY AUTO_INCREMENT,
   plan_id BIGINT NOT NULL,
+  action VARCHAR(16) NOT NULL DEFAULT 'drop',
   table_schema VARCHAR(64) NOT NULL,
   table_name VARCHAR(64) NOT NULL,
   retention_days INT NOT NULL DEFAULT 0,
@@ -108,3 +111,8 @@ CREATE TABLE IF NOT EXISTS partition_admin.cluster_lock (
   owner VARCHAR(128) NOT NULL DEFAULT '',
   expires_at DATETIME NULL
 );
+
+-- 升级兼容：v1 已部署环境补充预建分区相关列（TiDB 支持 ADD COLUMN IF NOT EXISTS，可重复执行）
+ALTER TABLE partition_admin.partition_retention_config ADD COLUMN IF NOT EXISTS precreate_interval VARCHAR(16) NOT NULL DEFAULT '';
+ALTER TABLE partition_admin.partition_retention_config ADD COLUMN IF NOT EXISTS precreate_ahead INT NOT NULL DEFAULT 0;
+ALTER TABLE partition_admin.partition_drop_item ADD COLUMN IF NOT EXISTS action VARCHAR(16) NOT NULL DEFAULT 'drop';

@@ -272,7 +272,12 @@ func SnapshotHash(items []model.Item) string {
 		for _, p := range it.Partitions {
 			names = append(names, p.Name)
 		}
-		parts = append(parts, it.TableSchema+"."+it.TableName+":"+strings.Join(names, ","))
+		key := it.TableSchema + "." + it.TableName + ":" + strings.Join(names, ",")
+		if it.Action == ActionAdd {
+			// 预建项额外纳入 SQL（含边界值），保证确认时边界未变化；drop 项保持原格式以兼容已有计划
+			key = "add:" + key + ":" + it.SQLText
+		}
+		parts = append(parts, key)
 	}
 	sort.Strings(parts)
 	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))

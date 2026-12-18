@@ -163,6 +163,10 @@ async function loadConfigs() {
   state.configs = await api('/api/configs');
 }
 
+function intervalLabel(v) {
+  return ({ auto: '自动识别', day: '日', week: '周', month: '月' })[v] || v;
+}
+
 async function renderConfigs() {
   await loadConfigs();
   const box = document.getElementById('content');
@@ -175,6 +179,7 @@ async function renderConfigs() {
       <td><b>${c.partition_retention_days}</b> 天</td>
       <td>${esc(c.time_kind)}</td>
       <td>${c.max_drop_per_run}</td>
+      <td class="nowrap">${c.precreate_interval && c.precreate_ahead ? `${esc(intervalLabel(c.precreate_interval))} · 提前 ${c.precreate_ahead} 个` : '<span class="muted">关闭</span>'}</td>
       <td>
         <label class="switch" title="${c.enabled ? '已启用' : '已停用'}">
           <input type="checkbox" ${c.enabled ? 'checked' : ''} ${op ? '' : 'disabled'} onchange="toggleConfig(${c.id})" />
@@ -188,13 +193,13 @@ async function renderConfigs() {
       </td>
     </tr>`).join('');
   box.innerHTML = `
-    <div class="banner banner-info">配置表存储于 <span class="mono">partition_admin.partition_retention_config</span>。分区过期判定：分区上界 ≤ 当前时间 − 保留天数（整个分区数据都已过期才删除），MAXVALUE 分区永不删除。</div>
+    <div class="banner banner-info">配置表存储于 <span class="mono">partition_admin.partition_retention_config</span>。分区过期判定：分区上界 ≤ 当前时间 − 保留天数（整个分区数据都已过期才删除），MAXVALUE 分区永不删除。开启「预建分区」后，计划中会同时生成预建未来分区的 SQL（ADD PARTITION；存在空的 MAXVALUE 分区时使用 REORGANIZE 拆分）。</div>
     <div class="panel">
       <div class="panel-head"><h2>保留策略配置表</h2><span class="muted">共 ${state.configs.length} 条</span></div>
       <div class="panel-body no-pad table-wrap">
         <table>
-          <thead><tr><th>ID</th><th>数据库</th><th>表名</th><th>保留天数</th><th>时间类型</th><th>单次上限</th><th>启用</th><th>备注</th><th>更新</th><th>操作</th></tr></thead>
-          <tbody>${rows || '<tr><td colspan="10" class="empty">暂无配置，请点击右上角「新增配置」</td></tr>'}</tbody>
+          <thead><tr><th>ID</th><th>数据库</th><th>表名</th><th>保留天数</th><th>时间类型</th><th>单次上限</th><th>预建分区</th><th>启用</th><th>备注</th><th>更新</th><th>操作</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="11" class="empty">暂无配置，请点击右上角「新增配置」</td></tr>'}</tbody>
         </table>
       </div>
     </div>`;
@@ -206,6 +211,7 @@ function openConfigModal(id) {
     ['auto', 'auto（自动识别）'], ['datetime', 'datetime（日期/时间列）'], ['epoch_seconds', 'epoch_seconds（秒级时间戳）'],
     ['epoch_millis', 'epoch_millis（毫秒时间戳）'], ['yyyymmdd', 'yyyymmdd（YYYYMMDD 整数）'], ['to_days', 'to_days（TO_DAYS 表达式）'],
   ];
+  const intervals = [['', '关闭'], ['auto', 'auto（按最后两个分区自动识别）'], ['day', '日'], ['week', '周'], ['month', '月']];
   showModal(`
     <div class="modal">
       <div class="modal-head"><h3>${c ? '编辑保留策略' : '新增保留策略'}</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
@@ -223,6 +229,13 @@ function openConfigModal(id) {
             <select id="c-kind">${kinds.map(([v, l]) => `<option value="${v}" ${c && c.time_kind === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
             <div class="help-text">RANGE COLUMNS 时间列通常为 auto；分区边界为整数时如自动识别失败请指定时间语义。</div>
           </label>
+          <div class="field-row">
+            <label class="field">预建粒度
+              <select id="c-interval">${intervals.map(([v, l]) => `<option value="${v}" ${(c ? (c.precreate_interval || '') : '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+            </label>
+            <label class="field">提前预建分区数<input id="c-ahead" type="number" min="0" max="366" value="${c ? (c.precreate_ahead || 0) : 0}" /></label>
+          </div>
+          <div class="help-text">预建：保证分区覆盖到「当前时间 + N 个粒度」之后，避免新数据写入 MAXVALUE 分区或因无分区而写入失败。新分区沿用已有分区的命名规则（如 p20260501）。单表单次最多预建 400 个分区，超出部分会在后续计划中继续补齐。暂不支持多列 RANGE COLUMNS 表。粒度选「关闭」或数量为 0 表示不预建。</div>
           <label class="field">备注<input id="c-remark" value="${c ? esc(c.remark || '') : ''}" placeholder="可填写业务说明" /></label>
           <label class="checkbox-line"><input id="c-enabled" type="checkbox" ${!c || c.enabled ? 'checked' : ''} /> 启用该清理策略</label>
         </form>
@@ -244,11 +257,14 @@ async function submitConfig(id) {
     partition_retention_days: parseInt(document.getElementById('c-days').value, 10),
     time_kind: document.getElementById('c-kind').value,
     max_drop_per_run: parseInt(document.getElementById('c-max').value, 10),
+    precreate_interval: document.getElementById('c-interval').value,
+    precreate_ahead: parseInt(document.getElementById('c-ahead').value, 10) || 0,
     remark: document.getElementById('c-remark').value.trim(),
     enabled: document.getElementById('c-enabled').checked,
   };
   if (!body.table_schema || !body.table_name) { errEl.textContent = '请填写数据库和表名'; return; }
   if (!body.partition_retention_days || body.partition_retention_days < 1) { errEl.textContent = '保留天数必须大于 0'; return; }
+  if (body.precreate_interval && body.precreate_ahead < 1) { errEl.textContent = '已选择预建粒度时，提前预建分区数必须大于 0'; return; }
   const btn = document.getElementById('config-save-btn');
   btn.disabled = true; btn.textContent = '保存中...';
   try {
@@ -353,17 +369,18 @@ function renderPlanDetail() {
     ? `<button class="btn btn-danger" onclick="openConfirmModal(${p.id})">确认执行</button>
        <button class="btn" onclick="askCancelPlan(${p.id})">取消计划</button>` : '';
   const itemsHtml = (p.items || []).map(it => {
+    const isAdd = it.action === 'add';
     const partsRows = (it.partitions || []).map(x => `
       <tr>
         <td class="mono">${esc(x.name)}</td>
         <td class="nowrap">${esc(x.lower_bound)}</td>
         <td class="nowrap">${esc(x.upper_bound)}</td>
-        <td>${x.est_rows}</td>
+        ${isAdd ? '' : `<td>${x.est_rows}</td>`}
       </tr>`).join('');
     const partsTable = (it.partitions && it.partitions.length) ? `
-      <div class="section-title">将删除的分区（${it.partition_count} 个）</div>
+      <div class="section-title">${isAdd ? '将预建的分区' : '将删除的分区'}（${it.partition_count} 个）</div>
       <div class="table-wrap" style="border:1px solid var(--border);border-radius:8px;overflow:hidden">
-        <table><thead><tr><th>分区名</th><th>数据下界</th><th>数据上界（开区间）</th><th>预估行数</th></tr></thead>
+        <table><thead><tr><th>分区名</th><th>数据下界</th><th>数据上界（开区间）</th>${isAdd ? '' : '<th>预估行数</th>'}</tr></thead>
         <tbody>${partsRows}</tbody></table>
       </div>` : '';
     const sqlBox = it.sql_text ? `
@@ -372,11 +389,12 @@ function renderPlanDetail() {
       <div class="item-card">
         <div class="item-head">
           <div>
-            <div class="item-title mono">${esc(it.table_schema)}.${esc(it.table_name)}</div>
+            <div class="item-title mono">${esc(it.table_schema)}.${esc(it.table_name)} <span class="muted" style="font-family:inherit;font-weight:normal">· ${isAdd ? '预建分区' : '清理过期分区'}</span></div>
             <div class="item-facts">
+              ${isAdd ? `<span>预建基准时间 ${esc(it.cutoff_time || '-')}</span><span>新增分区 ${it.partition_count} 个</span>` : `
               <span>保留 ${it.retention_days} 天</span>
               <span>截止时间 ${esc(it.cutoff_time || '-')}</span>
-              <span>过期分区 ${it.partition_count} 个</span>
+              <span>过期分区 ${it.partition_count} 个</span>`}
               ${it.duration_ms ? `<span>耗时 ${it.duration_ms} ms</span>` : ''}
             </div>
           </div>
@@ -402,7 +420,7 @@ function renderPlanDetail() {
   let banner = '';
   if (p.status === 'pending_confirm') banner = `<div class="banner banner-warn">计划待人工确认：请仔细核对下方分区范围与 SQL，确认无误后点击「确认执行」。</div>`;
   if (p.status === 'dry_run') banner = `<div class="banner banner-info">试运行（dry_run）计划：仅生成 SQL 并记录日志，不会执行 DDL。</div>`;
-  if (p.status === 'expired') banner = `<div class="banner banner-danger">计划已失效：预览后分区元数据发生变化，请重新生成清理计划。</div>`;
+  if (p.status === 'expired') banner = `<div class="banner banner-danger">计划已失效：${esc(p.error || '预览后分区元数据发生变化，请重新生成计划')}</div>`;
   if (p.status === 'cancelled') banner = `<div class="banner banner-info">计划已取消，未执行任何 DDL。</div>`;
   if (p.status === 'noop') banner = `<div class="banner banner-info">没有需要清理的过期分区，本次计划无需执行任何 DDL。</div>`;
   el.innerHTML = `
@@ -457,9 +475,9 @@ function openConfirmModal(id) {
     <div class="sql-box"><code>${esc(it.sql_text)}</code></div>`).join('');
   showModal(`
     <div class="modal modal-wide">
-      <div class="modal-head"><h3>确认执行清理计划</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
+      <div class="modal-head"><h3>确认执行计划（清理过期分区 / 预建分区）</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
       <div class="modal-body">
-        <div class="banner banner-danger">确认后将真实执行以下 DROP PARTITION SQL，被删除分区的数据<b>不可恢复</b>，请再次确认分区范围与保留天数无误！</div>
+        <div class="banner banner-danger">确认后将真实执行以下 SQL（DROP PARTITION 清理过期分区 / ADD、REORGANIZE PARTITION 预建分区），被删除分区的数据<b>不可恢复</b>，请再次确认分区范围与保留天数无误！</div>
         <div class="sql-list">${stmts || '<div class="empty">没有可执行 SQL</div>'}</div>
       </div>
       <div class="modal-foot">
