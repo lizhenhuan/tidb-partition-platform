@@ -175,7 +175,7 @@ TIDB_DSN='partition_mgr:ChangeMe_StrongPwd@tcp(192.168.2.1:4704)/?parseTime=true
 | v9.0.0-beta.2（nightly） | 通过 | 全部功能 |
 
 - 各版本均不存在 `tidb_enable_reorganize_partition` 之类的开关，REORGANIZE PARTITION 在 v7.0+ 默认可用。
-- 控制面升级不依赖 `ADD COLUMN IF NOT EXISTS`：启动时查询 `information_schema.columns`，缺列时才执行普通 `ALTER TABLE ... ADD COLUMN`。
+- 控制面升级不依赖 `ADD COLUMN IF NOT EXISTS`：启动时查询 `information_schema.columns`，缺列时才执行普通 `ALTER TABLE ... ADD COLUMN`；DBA 手工升级请执行 `migrations/upgrade_v1.0.0_to_v1.1.0.sql`（普通 `ADD COLUMN`，已存在列时跳过对应语句），`schema.sql` 仅用于全新初始化。
 - 矩阵基于 unistore 单机模式验证 SQL/DDL 语义兼容性；生产（PD + TiKV 集群）上 DDL 为异步执行，建议上线前在预发集群再走一遍预览 → 确认流程。
 - 复现：`OLD_BIN=<v1.0.0 二进制> NEW_BIN=<当前二进制> python3 scripts/compat_matrix.py v6.5.12 v7.1.6 v7.5.8 v8.1.2 v8.5.8`（需先 `tiup install tidb:<版本>`，依赖 pymysql）。
 
@@ -399,7 +399,7 @@ mysqldump -h 192.168.2.1 -P 4704 -u root -p --databases partition_admin > partit
 sudo systemctl stop partition-platform
 # 升级：替换二进制后重启（配置与数据在 TiDB，不会丢失）
 # v1.0.0 → v1.1.0：启动时检查 information_schema 并自动 ALTER TABLE ... ADD COLUMN 补充预建相关列；
-# 如使用最小权限账号（无 ALTER partition_admin 权限），请先由 DBA 执行一次最新的 schema.sql
+# 如使用最小权限账号（无 ALTER partition_admin 权限），请先由 DBA 执行一次 migrations/upgrade_v1.0.0_to_v1.1.0.sql 后重启
 sudo systemctl restart partition-platform
 # 卸载服务（保留 TiDB 中的控制面数据）
 sudo systemctl disable --now partition-platform

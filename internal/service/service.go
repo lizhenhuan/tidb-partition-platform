@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"partition-platform/internal/model"
@@ -22,6 +23,11 @@ type Service struct {
 	Store *store.Store
 	Loc   *time.Location
 	Log   *slog.Logger
+
+	versionMu           sync.Mutex
+	versionLoaded       bool
+	reorganizeSupported bool
+	serverVersion       string
 }
 
 func New(db *sql.DB, st *store.Store, loc *time.Location, log *slog.Logger) *Service {
@@ -177,7 +183,7 @@ func (s *Service) Confirm(ctx context.Context, planID int64, operator string) (*
 			skippedAtConfirm++
 			s.Log.Warn("plan item skipped at confirm", "plan_no", plan.PlanNo, "action", items[i].Action,
 				"schema", items[i].TableSchema, "table", items[i].TableName, "reason", items[i].Note)
-			_ = s.Store.UpdateItemResult(ctx, items[i].ID, "skipped", items[i].Note, 0)
+			_ = s.Store.UpdateItemSkipped(ctx, items[i].ID, items[i].Note)
 		}
 	}
 
@@ -257,11 +263,32 @@ func (s *Service) loadMeta(ctx context.Context, cfg model.Config, checkMax bool)
 		meta.MaxValueErr = err.Error()
 		s.Log.Warn("check maxvalue partition failed", "schema", cfg.TableSchema, "table", cfg.TableName, "error", err)
 	}
-	if ok, ver, err := tidbmeta.ReorganizeSupported(ctx, s.DB); err == nil && !ok {
+	if ok, ver, err := s.reorganizeSupport(ctx); err != nil {
+		meta.ReorganizeErr = err.Error()
+		s.Log.Warn("check tidb version failed", "error", err)
+	} else if !ok {
 		meta.ReorganizeUnsupported = true
 		meta.ServerVersion = ver
 	}
 	return meta, nil
+}
+
+// reorganizeSupport caches SELECT VERSION() once so previews/confirms do not query it per table.
+// Errors are not cached, and callers must fail closed (skip REORGANIZE) when the version is unknown.
+func (s *Service) reorganizeSupport(ctx context.Context) (bool, string, error) {
+	s.versionMu.Lock()
+	defer s.versionMu.Unlock()
+	if s.versionLoaded {
+		return s.reorganizeSupported, s.serverVersion, nil
+	}
+	ok, ver, err := tidbmeta.ReorganizeSupported(ctx, s.DB)
+	if err != nil {
+		return false, "", err
+	}
+	s.versionLoaded = true
+	s.reorganizeSupported = ok
+	s.serverVersion = ver
+	return ok, ver, nil
 }
 
 // replanForConfirm re-evaluates one stored plan item against current metadata.
@@ -311,6 +338,8 @@ func reconcile(stored, fresh []model.Item, snapshot string) (items []model.Item,
 					}
 					items[i].Status = "skipped"
 					items[i].SQLText = ""
+					items[i].Partitions = []model.PartitionBound{}
+					items[i].PartitionCount = 0
 					items[i].Note = reason
 				} else {
 					// preview did not plan any add DDL; never execute one that appeared later

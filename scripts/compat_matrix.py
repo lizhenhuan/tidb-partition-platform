@@ -154,6 +154,9 @@ def run_version(ver, idx):
         ddl.append(f"CREATE TABLE e2e.chg_add (id BIGINT, created_at DATETIME) PARTITION BY RANGE COLUMNS(created_at) ({parts})")
         parts = ",".join(f"PARTITION p{(today + timedelta(d)).strftime('%Y%m%d')} VALUES LESS THAN ('{(today + timedelta(d + 1)).strftime('%Y-%m-%d')}')" for d in range(-10, 1))
         ddl.append(f"CREATE TABLE e2e.chg_drop (id BIGINT, created_at DATETIME) PARTITION BY RANGE COLUMNS(created_at) ({parts})")
+        # 预建项变化但清理项不变：清理仍应执行，预建项跳过
+        parts = ",".join(f"PARTITION p{(today + timedelta(d)).strftime('%Y%m%d')} VALUES LESS THAN ('{(today + timedelta(d + 1)).strftime('%Y-%m-%d')}')" for d in range(-10, 1))
+        ddl.append(f"CREATE TABLE e2e.chg_both (id BIGINT, created_at DATETIME) PARTITION BY RANGE COLUMNS(created_at) ({parts})")
         for s in ddl:
             c.execute(s)
 
@@ -234,7 +237,8 @@ def run_version(ver, idx):
 
         # 4. 元数据变化
         for t, extra in {"chg_add": dict(partition_retention_days=30, precreate_interval="day", precreate_ahead=2),
-                         "chg_drop": dict(partition_retention_days=3)}.items():
+                         "chg_drop": dict(partition_retention_days=3),
+                         "chg_both": dict(partition_retention_days=3, precreate_interval="day", precreate_ahead=2)}.items():
             st, r = h.call("POST", "/api/configs", dict(table_schema="e2e", table_name=t, **extra))
             ids[t] = r.get("id")
         st, pa = h.call("POST", "/api/plans/preview", {"config_ids": [ids["chg_add"]]})
@@ -247,6 +251,20 @@ def run_version(ver, idx):
         c.execute(f"ALTER TABLE e2e.chg_drop DROP PARTITION `{drop_item['partitions'][0]['name']}`")
         st, r = h.call("POST", f"/api/plans/{pd['id']}/confirm")
         check("元数据变化：清理项变化 → 整单失效", st != 200 and "元数据已变化" in r.get("error", ""), r.get("error", ""))
+        st, pb = h.call("POST", "/api/plans/preview", {"config_ids": [ids["chg_both"]]})
+        c.execute(f"ALTER TABLE e2e.chg_both ADD PARTITION (PARTITION px VALUES LESS THAN ('{(today + timedelta(4)).strftime('%Y-%m-%d')}'))")
+        st, r = h.call("POST", f"/api/plans/{pb['id']}/confirm")
+        st2, pb2 = h.call("GET", f"/api/plans/{pb['id']}")
+        both_items = {(i["action"], i["status"]): i for i in pb2.get("items", [])}
+        both_add = both_items.get(("add", "skipped")) or {}
+        both_drop = both_items.get(("drop", "success")) or {}
+        dropped_old = all(f"p{(today + timedelta(d)).strftime('%Y%m%d')}" not in [b[0] for b in bounds("chg_both")] for d in range(-10, -3))
+        check("元数据变化：仅预建项变化 → 跳过预建并清理旧 SQL，清理项照常执行",
+              st == 200 and pb2.get("status") == "success" and bool(both_drop) and bool(both_add)
+              and both_add.get("sql_text", "") == "" and not both_add.get("partitions") and dropped_old,
+              json.dumps({"preview": pb.get("status"), "confirm": r.get("error", "") if st != 200 else "ok",
+                          "items": [{"action": i.get("action"), "status": i.get("status"), "sql": i.get("sql_text", "")[:40]}
+                                    for i in pb2.get("items", [])]}, ensure_ascii=False)[:500])
         db.close()
     except Exception as e:  # noqa
         check("脚本异常", False, repr(e))

@@ -141,3 +141,29 @@ func TestConfirmNeverRunsAddThatAppearedLater(t *testing.T) {
 		t.Fatalf("add DDL not in preview must not run at confirm: expired=%v status=%s", expired, items[1].Status)
 	}
 }
+
+func TestConfirmAddChangeStillRunsDrop(t *testing.T) {
+	l := shanghai(t)
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, l)
+	stored, snap := preview(t, dailyMeta(false), now)
+	if stored[0].Status != "pending" || stored[1].Status != "pending" {
+		t.Fatalf("expected drop+add pending at preview, got %s/%s", stored[0].Status, stored[1].Status)
+	}
+	// 确认前最后一个分区已推进：add 项需跳过，但 drop 项应照常执行
+	meta := dailyMeta(false)
+	meta.Partitions = append(meta.Partitions, tidbmeta.PartitionMeta{
+		Name: "p20261218", Description: "'2026-12-19 00:00:00'",
+		Method: "RANGE COLUMNS", Expression: "`created_at`", Ordinal: 4,
+	})
+	items, expired := confirm(t, stored, snap, meta, nil, now)
+	if expired {
+		t.Fatalf("add-only change must not expire the plan")
+	}
+	if items[0].Status != "pending" || items[0].SQLText != stored[0].SQLText {
+		t.Fatalf("drop item must still execute: %s", items[0].Status)
+	}
+	if items[1].Status != "skipped" || items[1].SQLText != "" || len(items[1].Partitions) != 0 || items[1].PartitionCount != 0 {
+		t.Fatalf("add item must be skipped cleanly: status=%s sql=%q parts=%d count=%d",
+			items[1].Status, items[1].SQLText, len(items[1].Partitions), items[1].PartitionCount)
+	}
+}

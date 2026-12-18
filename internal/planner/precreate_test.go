@@ -100,8 +100,8 @@ func TestPrecreateSkipsNonEmptyMaxvalue(t *testing.T) {
 	meta.MaxValueChecked, meta.MaxValueHasRows = true, true
 	cfg := model.Config{TableSchema: "db1", TableName: "t1", RetentionDays: 7, PrecreateInterval: "day", PrecreateAhead: 3}
 	it := PlanPrecreate(cfg, meta, now, l)
-	if it.Status != "skipped" || !strings.Contains(it.Note, "已有数据") || it.SQLText != "" {
-		t.Fatalf("expected skipped for non-empty MAXVALUE, got %s (%s)", it.Status, it.Note)
+	if it.Status != "skipped" || !strings.Contains(it.Note, "已有数据") || it.SQLText != "" || len(it.Partitions) != 0 || it.PartitionCount != 0 {
+		t.Fatalf("expected skipped for non-empty MAXVALUE, got %s (%s) parts=%d count=%d", it.Status, it.Note, len(it.Partitions), it.PartitionCount)
 	}
 	meta.MaxValueChecked = false
 	if it := PlanPrecreate(cfg, meta, now, l); it.Status != "skipped" {
@@ -236,8 +236,8 @@ func TestPrecreateMaxValueProbeErrorNote(t *testing.T) {
 	meta.MaxValueErr = "SELECT command denied"
 	cfg := model.Config{TableSchema: "db", TableName: "t", RetentionDays: 30, PrecreateInterval: "day", PrecreateAhead: 2}
 	it := PlanPrecreate(cfg, meta, now, l)
-	if it.Status != "skipped" || !strings.Contains(it.Note, "SELECT command denied") || it.SQLText != "" {
-		t.Fatalf("expected skipped with probe error, got %s (%s)", it.Status, it.Note)
+	if it.Status != "skipped" || !strings.Contains(it.Note, "SELECT command denied") || it.SQLText != "" || len(it.Partitions) != 0 || it.PartitionCount != 0 {
+		t.Fatalf("expected skipped with probe error, got %s (%s) parts=%d", it.Status, it.Note, len(it.Partitions))
 	}
 	// 同一份元数据下清理项不受影响
 	cfg.RetentionDays = 1
@@ -269,5 +269,28 @@ func TestPrecreateReorganizeUnsupportedOnOldTiDB(t *testing.T) {
 	meta2.ReorganizeUnsupported = true
 	if it := PlanPrecreate(cfg, meta2, now, l); it.Status != "pending" || !strings.Contains(it.SQLText, "ADD PARTITION") {
 		t.Fatalf("ADD PARTITION should still work on old TiDB, got %s", it.Status)
+	}
+}
+
+func TestPrecreateReorganizeVersionCheckErrorFailsClosed(t *testing.T) {
+	l := loc(t)
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, l)
+	meta := colMeta("RANGE COLUMNS", "`created_at`", "created_at", "datetime",
+		pm("p20261217", "'2026-12-18'"),
+		pm("pmax", "MAXVALUE"),
+	)
+	meta.MaxValueChecked = true
+	meta.ReorganizeErr = "SELECT VERSION failed"
+	cfg := model.Config{TableSchema: "db", TableName: "t", RetentionDays: 30, PrecreateInterval: "day", PrecreateAhead: 2}
+	it := PlanPrecreate(cfg, meta, now, l)
+	if it.Status != "skipped" || !strings.Contains(it.Note, "SELECT VERSION failed") ||
+		it.SQLText != "" || len(it.Partitions) != 0 || it.PartitionCount != 0 {
+		t.Fatalf("expected conservative skip on version probe error, got %s (%s) sql=%q parts=%d", it.Status, it.Note, it.SQLText, len(it.Partitions))
+	}
+	// 无 MAXVALUE 时不受版本探测失败影响
+	meta2 := colMeta("RANGE COLUMNS", "`created_at`", "created_at", "datetime", pm("p20261217", "'2026-12-18'"))
+	meta2.ReorganizeErr = "SELECT VERSION failed"
+	if it := PlanPrecreate(cfg, meta2, now, l); it.Status != "pending" || !strings.Contains(it.SQLText, "ADD PARTITION") {
+		t.Fatalf("ADD PARTITION should not depend on version probe, got %s (%s)", it.Status, it.Note)
 	}
 }

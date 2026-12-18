@@ -75,6 +75,9 @@ func PlanPrecreateUntil(cfg model.Config, meta *tidbmeta.TableMeta, base time.Ti
 	item.CutoffTime = base.Format(DisplayLayout)
 	skip := func(format string, a ...any) model.Item {
 		item.Note = "预建分区：" + fmt.Sprintf(format, a...)
+		item.Partitions = []model.PartitionBound{}
+		item.PartitionCount = 0
+		item.SQLText = ""
 		return item
 	}
 	if !PrecreateEnabled(cfg) {
@@ -203,6 +206,9 @@ func PlanPrecreateUntil(cfg model.Config, meta *tidbmeta.TableMeta, base time.Ti
 		}
 		if meta.MaxValueHasRows {
 			return skip("MAXVALUE 分区 %s 中已有数据，拆分会重写数据，请评估后人工处理", maxPart.Name)
+		}
+		if meta.ReorganizeErr != "" {
+			return skip("检查 TiDB 版本失败（%s），无法确认是否支持 REORGANIZE PARTITION 拆分 MAXVALUE 分区 %s，本次保守跳过", meta.ReorganizeErr, maxPart.Name)
 		}
 		if meta.ReorganizeUnsupported {
 			return skip("当前 TiDB 版本（%s）低于 v7.0，不支持 REORGANIZE PARTITION 拆分 MAXVALUE 分区 %s，请人工处理或升级 TiDB", meta.ServerVersion, maxPart.Name)
