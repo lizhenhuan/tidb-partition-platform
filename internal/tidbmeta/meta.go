@@ -39,7 +39,9 @@ type TableMeta struct {
 	MaxValueErr string
 	// ReorganizeUnsupported 为 true 表示当前 TiDB 版本（< v7.0）不支持 REORGANIZE PARTITION
 	ReorganizeUnsupported bool
-	ServerVersion         string
+	// ReorganizeErr 记录版本探测失败原因；探测失败时保守跳过 REORGANIZE
+	ReorganizeErr string
+	ServerVersion string
 }
 
 var tidbVerRe = regexp.MustCompile(`TiDB-v(\d+)\.`)

@@ -82,7 +82,7 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 			if strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 				continue // 多副本同时启动时可能已被其他实例补上
 			}
-			return fmt.Errorf("升级控制面表结构失败（%s: %w）。请确认平台账号对 partition_admin 有 ALTER 权限，或由 DBA 手工执行 migrations/schema.sql 末尾的 ALTER TABLE 语句后重启", q, err)
+			return fmt.Errorf("升级控制面表结构失败（%s: %w）。请确认平台账号对 partition_admin 有 ALTER 权限，或由 DBA 手工执行 migrations/upgrade_v1.0.0_to_v1.1.0.sql 后重启", q, err)
 		}
 	}
 	return nil
@@ -472,6 +472,20 @@ func (s *Store) UpdateItemResult(ctx context.Context, itemID int64, status, errM
 	_, err := s.DB.ExecContext(ctx,
 		`UPDATE partition_admin.partition_drop_item SET status = ?, error = ?, duration_ms = ? WHERE id = ?`,
 		status, errMsg, durationMs, itemID)
+	return err
+}
+
+// UpdateItemSkipped marks an item skipped at confirm time and clears the preview SQL/partitions
+// so the plan detail does not show stale DDL for an action that will not run.
+func (s *Store) UpdateItemSkipped(ctx context.Context, itemID int64, note string) error {
+	r := []rune(note)
+	if len(r) > 512 {
+		note = string(r[:512])
+	}
+	_, err := s.DB.ExecContext(ctx,
+		`UPDATE partition_admin.partition_drop_item
+		 SET status = 'skipped', note = ?, error = '', sql_text = '', partitions_json = '[]', partition_count = 0, duration_ms = 0
+		 WHERE id = ?`, note, itemID)
 	return err
 }
 

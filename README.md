@@ -15,6 +15,7 @@ internal/scheduler        cron 调度 + 加载/重载
 internal/api              HTTP API、登录会话、RBAC
 web/                      前端静态资源（embed 进二进制）
 migrations/schema.sql     控制面建表 SQL（与 internal/store/schema.sql 一致）
+migrations/upgrade_v1.0.0_to_v1.1.0.sql  v1.0.0 控制面表手工升级脚本（普通 ADD COLUMN）
 scripts/gen_demo_sql.js   生成演示分区表 SQL
 scripts/demo_seed.sql     演示数据 SQL（db1~db4）
 scripts/run_server.sh     本机启动脚本（ADDR 默认 :18080）
