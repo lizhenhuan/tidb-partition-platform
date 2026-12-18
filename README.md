@@ -41,9 +41,10 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o par
   - 停止：`launchctl remove com.loop.tidb-partition-platform`
 - 访问地址：`http://127.0.0.1:18080`
 - 环境变量：
-  - `TIDB_DSN`：默认 `root:root@tcp(192.168.2.1:4704)/?parseTime=true&loc=Asia%2FShanghai&timeout=5s&readTimeout=60s&writeTimeout=60s`
+  - `TIDB_DSN`：默认 `root:root@tcp(192.168.2.1:4704)/?parseTime=true&loc=<APP_TIMEZONE URL 编码>&timeout=5s&readTimeout=60s&writeTimeout=60s`（默认 `APP_TIMEZONE=Asia/Shanghai` 时即 `loc=Asia%2FShanghai`）；自定义 `TIDB_DSN` 时需保证 `loc` 与 `APP_TIMEZONE` 一致
   - `ADDR`：默认 `:8080`（启动脚本里为 `:18080`）
   - `APP_NAME`：页面左上角与浏览器标题显示的项目名称，不配置时默认 `TiDB 分区管理平台`
+  - `APP_TIMEZONE`：调度与分区边界计算使用的时区（IANA 名称），不配置时默认 `Asia/Shanghai`
   - `SESSION_SECRET`：不配置时启动随机生成（重启后需重新登录）
 
 ## 初始账号（存储在 `partition_admin.platform_user`，密码 bcrypt 哈希）
@@ -74,7 +75,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o par
 - 执行前获取 TiDB 租约锁 `cluster_lock`，防止并发/多副本重复执行。
 - 前端不提交任意 SQL，所有 DDL 由后端校验标识符后生成；前端仅提交计划 ID 确认。
 - 预建未来分区（可选）：配置 `precreate_interval`（auto/day/week/month）与 `precreate_ahead`（提前 N 个粒度）后，计划中额外生成预建 SQL：无 MAXVALUE 时 `ADD PARTITION`；最后一个分区为空的 MAXVALUE 时 `REORGANIZE PARTITION pmax INTO (...)`（TiDB v7.0+）；MAXVALUE 已有数据则跳过并提示人工处理。新分区沿用已有命名规则与边界格式，详见 `DEPLOYMENT.md` 3.4。
-- 定时模式：`dry_run`（只生成计划 + SQL 日志）、`approve`（待人工确认）、`auto`（自动执行）；时区固定 `Asia/Shanghai`，默认 cron `0 2 * * *`。
+- 定时模式：`dry_run`（只生成计划 + SQL 日志）、`approve`（待人工确认）、`auto`（自动执行）；时区通过 `APP_TIMEZONE` 配置（默认 `Asia/Shanghai`），默认 cron `0 2 * * *`。
 
 ## API 摘要
 

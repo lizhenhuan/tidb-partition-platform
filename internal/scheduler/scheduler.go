@@ -45,6 +45,13 @@ func (s *Scheduler) Reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	timezone := s.loc.String()
+	if sc.Timezone != timezone {
+		if err := s.store.SetScheduleTimezone(ctx, timezone); err != nil {
+			return err
+		}
+		sc.Timezone = timezone
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cron != nil {
