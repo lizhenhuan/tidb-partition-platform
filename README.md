@@ -32,6 +32,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o par
 
 ## 运行与访问
 
+> 使用与配置说明（如何配置分区删除、分区预创建、生成/确认计划等）请参考 **`USER_MANUAL.md`**。
 > 生产/客户环境部署请参考 **`DEPLOYMENT.md`**（TiDB 账号授权、系统表初始化、systemd 启动、验证与故障排查）。
 
 - 控制面库表：`192.168.2.1:4704` 上的 `partition_admin` schema（与业务表同集群）。
