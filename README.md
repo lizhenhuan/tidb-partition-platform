@@ -49,6 +49,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o par
   - `APP_NAME`：页面左上角与浏览器标题显示的项目名称，不配置时默认 `TiDB 分区管理平台`
   - `APP_TIMEZONE`：调度与分区边界计算使用的时区（IANA 名称），不配置时默认 `Asia/Shanghai`
   - `SESSION_SECRET`：不配置时启动随机生成（重启后需重新登录）
+  - `PRECREATE_REQUIRE_SECOND_REVIEW`：预创建确认是否要求双人复核（默认 `false`；设为 `true`/`1`/`yes` 后确认人不能与计划生成人相同）
 
 ## 初始账号（存储在 `partition_admin.platform_user`，密码 bcrypt 哈希）
 

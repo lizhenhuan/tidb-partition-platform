@@ -97,14 +97,51 @@ function showApp() {
   navigate('overview');
 }
 
-function navigate(view) {
+let navSeq = 0;
+
+function nextPaint() {
+  return new Promise(resolve => {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    } else {
+      setTimeout(resolve, 30);
+    }
+  });
+}
+
+function showPageLoading(label) {
+  const el = document.getElementById('page-loading');
+  if (!el) return;
+  const text = document.getElementById('page-loading-text');
+  if (text) text.textContent = label || '加载中…';
+  el.classList.remove('hidden');
+}
+
+function hidePageLoading(seq) {
+  if (seq !== navSeq) return;
+  const el = document.getElementById('page-loading');
+  if (el) el.classList.add('hidden');
+}
+
+async function navigate(view) {
+  const seq = ++navSeq;
   state.view = view;
   document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
   const titles = { overview: '总览', configs: '配置管理', plans: '清理计划', precreate: '预创建分区', logs: '执行日志', schedule: '定时任务' };
-  document.getElementById('page-title').textContent = titles[view] || view;
+  const title = titles[view] || view;
+  document.getElementById('page-title').textContent = title;
   renderTopActions(view);
+  showPageLoading(view === 'precreate' ? '正在加载「预创建分区」，首次加载分区表信息较多，请稍候…' : `正在加载「${title}」…`);
+  await nextPaint();
+  if (seq !== navSeq) return;
   const fn = { overview: renderOverview, configs: renderConfigs, plans: renderPlans, precreate: renderPrecreate, logs: renderLogs, schedule: renderSchedule }[view];
-  fn().catch(err => toast(err.message, 'error'));
+  try {
+    await fn();
+  } catch (err) {
+    if (seq === navSeq) toast(err.message, 'error');
+  } finally {
+    hidePageLoading(seq);
+  }
 }
 
 function renderTopActions(view) {
@@ -122,6 +159,7 @@ function renderTopActions(view) {
 /* ---------- overview ---------- */
 async function renderOverview() {
   const o = await api('/api/overview');
+  if (state.view !== 'overview') return;
   const box = document.getElementById('content');
   const plansHtml = (o.recent_plans || []).map(p => `
     <tr>
@@ -182,6 +220,7 @@ function planTypeLabel(t) {
 
 async function renderConfigs() {
   await loadConfigs();
+  if (state.view !== 'configs') return;
   const box = document.getElementById('content');
   const op = canOperate();
   const rows = state.configs.map(c => `
@@ -314,6 +353,7 @@ async function generatePlan() {
 
 async function renderPlans() {
   const plans = await api('/api/plans?limit=100');
+  if (state.view !== 'plans') return;
   state.plans = plans;
   const box = document.getElementById('content');
   box.innerHTML = `
@@ -528,6 +568,7 @@ async function renderPrecreate() {
     api('/api/precreate/schemas'),
     api('/api/precreate/plans?limit=100'),
   ]);
+  if (state.view !== 'precreate') return;
   state.precreateSchemas = schemas || [];
   state.precreatePlans = plans || [];
   if (!state.precreateSelected) state.precreateSelected = {};
@@ -832,6 +873,7 @@ async function doCancelPrecreate(id) {
 async function renderLogs() {
   const q = state.logsType ? '&plan_type=' + encodeURIComponent(state.logsType) : '';
   const [logs, audits] = await Promise.all([api('/api/logs?limit=200' + q), api('/api/audits?limit=200')]);
+  if (state.view !== 'logs') return;
   state.logsData = logs;
   state.auditsData = audits;
   const box = document.getElementById('content');
@@ -900,6 +942,7 @@ function renderLogsBody() {
 /* ---------- schedule ---------- */
 async function renderSchedule() {
   const sc = await api('/api/schedule');
+  if (state.view !== 'schedule') return;
   state.schedule = sc;
   const op = canOperate();
   const box = document.getElementById('content');
