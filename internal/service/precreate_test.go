@@ -191,6 +191,7 @@ func columnRowsFor(table string) driver.Rows {
 }
 
 func TestListPrecreateSchemas(t *testing.T) {
+	metadataQueried := false
 	h := &pcFakeHandler{query: func(query string, args []driver.NamedValue) (driver.Rows, error) {
 		switch {
 		case strings.Contains(query, "information_schema.schemata"):
@@ -202,12 +203,11 @@ func TestListPrecreateSchemas(t *testing.T) {
 				[]driver.Value{"db1", "t20"},
 				[]driver.Value{"db2", "tw"},
 			), nil
-		case strings.Contains(query, "information_schema.tables"):
-			return pcRowsOf([]string{"table_name"}, []driver.Value{args[1].Value}), nil
-		case strings.Contains(query, "information_schema.columns"):
-			return columnRowsFor(args[1].Value.(string)), nil
-		case strings.Contains(query, "information_schema.partitions"):
-			return partitionRowsFor(args[0].Value.(string), args[1].Value.(string)), nil
+		case strings.Contains(query, "information_schema.tables"),
+			strings.Contains(query, "information_schema.columns"),
+			strings.Contains(query, "information_schema.partitions"):
+			metadataQueried = true
+			return nil, errors.New("metadata must not be loaded on first paint: " + query)
 		}
 		return nil, errors.New("unexpected query: " + query)
 	}}
@@ -215,48 +215,107 @@ func TestListPrecreateSchemas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if metadataQueried {
+		t.Fatal("ListPrecreateSchemas loaded table metadata eagerly")
+	}
 	if len(got) != 3 {
 		t.Fatalf("schemas = %+v", got)
 	}
-	if got[0].Schema != "db1" || got[0].TableCount != 2 || len(got[0].Tables) != 2 {
+	if got[0].Schema != "db1" || got[0].TableCount != 2 || len(got[0].Tables) != 0 {
 		t.Fatalf("db1 = %+v", got[0])
 	}
-	t1 := got[0].Tables[0]
-	if t1.Table != "t1" || t1.Rule != "日分区" || !t1.IsTime || t1.Interval != "day" || t1.TimeKind != "datetime" || t1.PartitionMethod != "RANGE COLUMNS" {
-		t.Fatalf("t1 info = %+v", t1)
-	}
-	t20 := got[0].Tables[1]
-	if t20.Table != "t20" || t20.Rule != "非时间分区" || t20.IsTime || t20.Interval != "" {
-		t.Fatalf("t20 info = %+v", t20)
-	}
-	if got[1].Schema != "db2" || len(got[1].Tables) != 1 || got[1].Tables[0].Rule != "周分区" {
+	if got[1].Schema != "db2" || got[1].TableCount != 1 || len(got[1].Tables) != 0 {
 		t.Fatalf("db2 = %+v", got[1])
 	}
-	if got[2].Schema != "empty" || got[2].TableCount != 0 || got[2].Tables == nil || len(got[2].Tables) != 0 {
+	if got[2].Schema != "empty" || got[2].TableCount != 0 || len(got[2].Tables) != 0 {
 		t.Fatalf("empty schema = %+v", got[2])
 	}
 }
 
-func TestListPrecreateSchemasMetadataError(t *testing.T) {
+func TestListPrecreateSchemasListError(t *testing.T) {
+	h := &pcFakeHandler{query: func(query string, args []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(query, "information_schema.schemata") {
+			return pcRowsOf([]string{"schema_name"}, []driver.Value{"db1"}), nil
+		}
+		return nil, errors.New("partitions unavailable")
+	}}
+	if _, err := newPCService(t, h).ListPrecreateSchemas(context.Background()); err == nil || !strings.Contains(err.Error(), "partitions unavailable") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestListPrecreateSchemaTables(t *testing.T) {
+	h := &pcFakeHandler{query: func(query string, args []driver.NamedValue) (driver.Rows, error) {
+		switch {
+		case strings.Contains(query, "information_schema.schemata"):
+			return pcRowsOf([]string{"schema_name"}, []driver.Value{"db1"}, []driver.Value{"db2"}), nil
+		case strings.Contains(query, "GROUP BY table_schema, table_name"):
+			return pcRowsOf([]string{"table_schema", "table_name"},
+				[]driver.Value{"db1", "t1"},
+				[]driver.Value{"db1", "t20"},
+			), nil
+		case strings.Contains(query, "information_schema.columns"):
+			return pcRowsOf([]string{"table_name", "column_name", "data_type"},
+				[]driver.Value{"t1", "created_at", "datetime"},
+				[]driver.Value{"t20", "c1", "int"},
+			), nil
+		case strings.Contains(query, "information_schema.partitions"):
+			cols := []string{"table_name", "partition_name", "partition_method", "partition_expression", "partition_description", "partition_ordinal_position", "table_rows", "tidb_partition_id"}
+			return pcRowsOf(cols,
+				[]driver.Value{"t1", "p20261217", "RANGE COLUMNS", "`created_at`", "'2026-12-17'", int64(1), int64(100), int64(1)},
+				[]driver.Value{"t1", "p20261218", "RANGE COLUMNS", "`created_at`", "'2026-12-18'", int64(2), int64(100), int64(2)},
+				[]driver.Value{"t20", "p0", "RANGE", "`c1`", "0", int64(1), int64(0), int64(1)},
+				[]driver.Value{"t20", "p1", "RANGE", "`c1`", "10", int64(2), int64(0), int64(2)},
+				[]driver.Value{"t20", "p2", "RANGE", "`c1`", "MAXVALUE", int64(3), int64(0), int64(3)},
+			), nil
+		}
+		return nil, errors.New("unexpected query: " + query)
+	}}
+	got, err := newPCService(t, h).ListPrecreateSchemaTables(context.Background(), "db1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("tables = %+v", got)
+	}
+	t1 := got[0]
+	if t1.Table != "t1" || t1.Rule != "日分区" || !t1.IsTime || t1.Interval != "day" || t1.TimeKind != "datetime" || t1.PartitionMethod != "RANGE COLUMNS" || t1.PartitionExpression != "`created_at`" {
+		t.Fatalf("t1 info = %+v", t1)
+	}
+	t20 := got[1]
+	if t20.Table != "t20" || t20.Rule != "非时间分区" || t20.IsTime || t20.Interval != "" {
+		t.Fatalf("t20 info = %+v", t20)
+	}
+}
+
+func TestListPrecreateSchemaTablesMetadataError(t *testing.T) {
 	h := &pcFakeHandler{query: func(query string, args []driver.NamedValue) (driver.Rows, error) {
 		switch {
 		case strings.Contains(query, "information_schema.schemata"):
 			return pcRowsOf([]string{"schema_name"}, []driver.Value{"db1"}), nil
 		case strings.Contains(query, "GROUP BY table_schema, table_name"):
 			return pcRowsOf([]string{"table_schema", "table_name"}, []driver.Value{"db1", "t1"}), nil
-		case strings.Contains(query, "information_schema.tables"):
-			return pcRowsOf([]string{"table_name"}, []driver.Value{"t1"}), nil
 		case strings.Contains(query, "information_schema.columns"):
 			return nil, errors.New("columns down")
 		}
 		return nil, errors.New("unexpected query: " + query)
 	}}
-	got, err := newPCService(t, h).ListPrecreateSchemas(context.Background())
-	if err != nil {
-		t.Fatal(err)
+	_, err := newPCService(t, h).ListPrecreateSchemaTables(context.Background(), "db1")
+	if err == nil || !strings.Contains(err.Error(), "columns down") {
+		t.Fatalf("error = %v", err)
 	}
-	if len(got) != 1 || got[0].TableCount != 1 || got[0].Tables[0].Rule != "读取元数据失败" {
-		t.Fatalf("schemas = %+v", got)
+}
+
+func TestListPrecreateSchemaTablesInvalidSchema(t *testing.T) {
+	h := &pcFakeHandler{query: func(query string, args []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(query, "information_schema.schemata") {
+			return pcRowsOf([]string{"schema_name"}, []driver.Value{"db1"}), nil
+		}
+		return nil, errors.New("unexpected query: " + query)
+	}}
+	_, err := newPCService(t, h).ListPrecreateSchemaTables(context.Background(), "partition_admin")
+	if !errors.Is(err, ErrInvalidPrecreateSchema) {
+		t.Fatalf("error = %v", err)
 	}
 }
 

@@ -38,7 +38,7 @@
 
 ### 3.1 “预创建分区”页面
 
-1. **Schema 选择列表**：来自 `GET /api/precreate/schemas`，排除 `information_schema`、`mysql`、`performance_schema`、`METRICS_SCHEMA`、`INSPECTION_SCHEMA`、`partition_admin`；默认全部勾选，支持全选/全不选/反选；显示每个库下候选时间分区表数量。
+1. **Schema 选择列表**：来自 `GET /api/precreate/schemas`，排除 `information_schema`、`mysql`、`performance_schema`、`METRICS_SCHEMA`、`INSPECTION_SCHEMA`、`partition_admin`；默认全部勾选，支持全选/全不选/反选；页面打开时仅返回每个库下 RANGE 分区表数量，不加载表级元数据。用户展开某个库时再调用 `GET /api/precreate/schemas/{schema}/tables` 延迟加载该库下各表的 RANGE 分区类型与时间粒度（按库批量查询元数据），避免首次渲染逐表加载导致卡顿。
 2. **目标日期**：日期选择器（`YYYY-MM-DD`，按 `APP_TIMEZONE` 解释），必须晚于今天；不限制最大时间跨度。
 3. **生成预创建计划**：选择库并输入日期后点击按钮，仅生成待确认计划（不执行 DDL），跳转计划详情审阅。
 4. **计划详情审阅**：按库/表展示识别到的分区类型、时间语义、粒度、当前最大上界、待新增分区列表、生成的 SQL、状态与跳过原因。
@@ -145,7 +145,8 @@ pending_confirm ──确认且元数据与预览一致──> executing ──>
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/api/precreate/schemas` | viewer | 返回可选 schema 列表及候选时间分区表数量 |
+| GET | `/api/precreate/schemas` | viewer | 返回可选 schema 列表及候选时间分区表数量（不返回表级明细） |
+| GET | `/api/precreate/schemas/{schema}/tables` | viewer | 延迟加载单个 schema 下各 RANGE 分区表的类型与规则（展开库时调用） |
 | POST | `/api/precreate/plans/preview` | operator | 入参 `{"schemas":[...],"target_date":"2027-06-01"}`，生成待确认计划 |
 | GET | `/api/precreate/plans` | viewer | 预创建计划列表 |
 | GET | `/api/precreate/plans/{id}` | viewer | 计划详情（含条目） |

@@ -86,7 +86,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o par
 - 认证：`POST /api/login`、`POST /api/logout`、`GET /api/me`
 - 配置：`GET/POST /api/configs`、`PUT/DELETE /api/configs/{id}`、`POST /api/configs/{id}/toggle`
 - 清理计划：`POST /api/plans/preview`、`GET /api/plans`、`GET /api/plans/{id}`、`POST /api/plans/{id}/confirm`、`POST /api/plans/{id}/cancel`、`GET /api/plans/{id}/logs`
-- 预创建：`GET /api/precreate/schemas`、`POST /api/precreate/plans/preview`、`GET /api/precreate/plans`、`GET /api/precreate/plans/{id}`、`POST /api/precreate/plans/{id}/confirm`、`POST /api/precreate/plans/{id}/cancel`、`GET /api/precreate/plans/{id}/logs`
+- 预创建：`GET /api/precreate/schemas`、`GET /api/precreate/schemas/{schema}/tables`、`POST /api/precreate/plans/preview`、`GET /api/precreate/plans`、`GET /api/precreate/plans/{id}`、`POST /api/precreate/plans/{id}/confirm`、`POST /api/precreate/plans/{id}/cancel`、`GET /api/precreate/plans/{id}/logs`
 - 日志：`GET /api/logs?plan_type=drop|precreate`、`GET /api/audits`
 - 调度：`GET/PUT /api/schedule`、`POST /api/schedule/trigger`
 - 其他：`GET /api/overview`、`GET /api/users`、`GET /api/meta/partitions?schema=&table=`、`GET /api/health`
