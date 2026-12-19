@@ -138,6 +138,24 @@ func TestRoutesEnforceRBACBeforeHandlers(t *testing.T) {
 	}
 }
 
+func TestPrecreateSchemaTablesRequiresAuth(t *testing.T) {
+	s := testServer(t)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/precreate/schemas/db1/tables", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous schema tables must be unauthorized: %d", rec.Code)
+	}
+}
+
+func TestPrecreateSchemaTablesRejectsInvalidIdentifier(t *testing.T) {
+	s := testServer(t)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, requestWithCookie(http.MethodGet, "/api/precreate/schemas/bad-name/tables", testToken(t, "viewer")))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestMetaPartitionsRejectsInvalidIdentifiers(t *testing.T) {
 	s := testServer(t)
 	rec := httptest.NewRecorder()

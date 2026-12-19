@@ -16,20 +16,25 @@ import (
 )
 
 type PrecreateTableInfo struct {
-	Table           string `json:"table"`
-	PartitionMethod string `json:"partition_method"`
-	TimeKind        string `json:"time_kind"`
-	Interval        string `json:"interval"`
-	IsTime          bool   `json:"is_time"`
-	Rule            string `json:"rule"`
+	Table               string `json:"table"`
+	PartitionMethod     string `json:"partition_method"`
+	PartitionExpression string `json:"partition_expression"`
+	TimeKind            string `json:"time_kind"`
+	Interval            string `json:"interval"`
+	IsTime              bool   `json:"is_time"`
+	Rule                string `json:"rule"`
 }
+
+var ErrInvalidPrecreateSchema = errors.New("无效或不允许预创建的 schema")
 
 type PrecreateSchema struct {
 	Schema     string               `json:"schema"`
 	TableCount int                  `json:"table_count"`
-	Tables     []PrecreateTableInfo `json:"tables"`
+	Tables     []PrecreateTableInfo `json:"tables,omitempty"`
 }
 
+// ListPrecreateSchemas returns selectable schemas with only their RANGE partitioned
+// table counts, avoiding per-table metadata loading during first paint.
 func (s *Service) ListPrecreateSchemas(ctx context.Context) ([]PrecreateSchema, error) {
 	schemas, err := tidbmeta.ListUserSchemas(ctx, s.DB)
 	if err != nil {
@@ -39,29 +44,50 @@ func (s *Service) ListPrecreateSchemas(ctx context.Context) ([]PrecreateSchema, 
 	if err != nil {
 		return nil, err
 	}
-	bySchema := map[string][]PrecreateTableInfo{}
+	counts := make(map[string]int, len(schemas))
 	for _, t := range tables {
-		info := PrecreateTableInfo{Table: t.Table}
-		meta, err := tidbmeta.Load(ctx, s.DB, t.Schema, t.Table)
-		if err != nil {
-			info.Rule = "读取元数据失败"
-		} else {
-			info.PartitionMethod = strings.ToUpper(strings.TrimSpace(meta.Method))
-			rule := planner.ClassifyPrecreateTable(meta, s.Loc)
-			info.TimeKind = rule.TimeKind
-			info.Interval = rule.Interval
-			info.IsTime = rule.IsTime
-			info.Rule = rule.Label
-		}
-		bySchema[t.Schema] = append(bySchema[t.Schema], info)
+		counts[t.Schema]++
 	}
 	out := make([]PrecreateSchema, 0, len(schemas))
 	for _, sc := range schemas {
-		list := bySchema[sc]
-		if list == nil {
-			list = []PrecreateTableInfo{}
+		out = append(out, PrecreateSchema{Schema: sc, TableCount: counts[sc]})
+	}
+	return out, nil
+}
+
+// ListPrecreateSchemaTables lazily loads table-level partition classification for a
+// single schema, used when the user expands that schema.
+func (s *Service) ListPrecreateSchemaTables(ctx context.Context, schema string) ([]PrecreateTableInfo, error) {
+	schema = strings.TrimSpace(schema)
+	allowed, err := tidbmeta.ListUserSchemas(ctx, s.DB)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	for _, sc := range allowed {
+		if sc == schema {
+			ok = true
+			break
 		}
-		out = append(out, PrecreateSchema{Schema: sc, TableCount: len(list), Tables: list})
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidPrecreateSchema, schema)
+	}
+	metas, err := tidbmeta.LoadRangeTables(ctx, s.DB, schema)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PrecreateTableInfo, 0, len(metas))
+	for _, meta := range metas {
+		info := PrecreateTableInfo{Table: meta.Table}
+		info.PartitionMethod = strings.ToUpper(strings.TrimSpace(meta.Method))
+		info.PartitionExpression = strings.TrimSpace(meta.Expression)
+		rule := planner.ClassifyPrecreateTable(meta, s.Loc)
+		info.TimeKind = rule.TimeKind
+		info.Interval = rule.Interval
+		info.IsTime = rule.IsTime
+		info.Rule = rule.Label
+		out = append(out, info)
 	}
 	return out, nil
 }
@@ -86,7 +112,7 @@ func (s *Service) validatePrecreateSchemas(ctx context.Context, schemas []string
 			continue
 		}
 		if !allowedSet[sc] {
-			return nil, fmt.Errorf("无效或不允许预创建的 schema: %s", sc)
+			return nil, fmt.Errorf("%w: %s", ErrInvalidPrecreateSchema, sc)
 		}
 		if seen[sc] {
 			continue

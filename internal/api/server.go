@@ -117,6 +117,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/plans/{id}/logs", s.auth("viewer", s.planLogs))
 
 	mux.HandleFunc("GET /api/precreate/schemas", s.auth("viewer", s.precreateSchemas))
+	mux.HandleFunc("GET /api/precreate/schemas/{schema}/tables", s.auth("viewer", s.precreateSchemaTables))
 	mux.HandleFunc("POST /api/precreate/plans/preview", s.auth("operator", s.previewPrecreate))
 	mux.HandleFunc("GET /api/precreate/plans", s.auth("viewer", s.listPrecreatePlans))
 	mux.HandleFunc("GET /api/precreate/plans/{id}", s.auth("viewer", s.getPrecreatePlan))
@@ -580,6 +581,27 @@ func (s *Server) precreateSchemas(w http.ResponseWriter, r *http.Request, u *Cla
 		schemas = []service.PrecreateSchema{}
 	}
 	writeJSON(w, http.StatusOK, schemas)
+}
+
+func (s *Server) precreateSchemaTables(w http.ResponseWriter, r *http.Request, u *Claims) {
+	schema := strings.TrimSpace(r.PathValue("schema"))
+	if !identRe.MatchString(schema) {
+		writeErr(w, http.StatusBadRequest, "schema 参数不合法")
+		return
+	}
+	tables, err := s.svc.ListPrecreateSchemaTables(r.Context(), schema)
+	if err != nil {
+		if errors.Is(err, service.ErrInvalidPrecreateSchema) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if tables == nil {
+		tables = []service.PrecreateTableInfo{}
+	}
+	writeJSON(w, http.StatusOK, tables)
 }
 
 func (s *Server) previewPrecreate(w http.ResponseWriter, r *http.Request, u *Claims) {

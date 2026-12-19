@@ -11,6 +11,9 @@ const state = {
   precreateSchemas: [],
   precreateSelected: null,
   precreateExpanded: {},
+  precreateTables: {},
+  precreateTablesLoading: {},
+  precreateTablesError: {},
   precreatePlans: [],
   precreateSelectedPlanId: null,
   precreatePlanDetail: null,
@@ -131,7 +134,7 @@ async function navigate(view) {
   const title = titles[view] || view;
   document.getElementById('page-title').textContent = title;
   renderTopActions(view);
-  showPageLoading(view === 'precreate' ? '正在加载「预创建分区」，首次加载分区表信息较多，请稍候…' : `正在加载「${title}」…`);
+  showPageLoading(`正在加载「${title}」…`);
   await nextPaint();
   if (seq !== navSeq) return;
   const fn = { overview: renderOverview, configs: renderConfigs, plans: renderPlans, precreate: renderPrecreate, logs: renderLogs, schedule: renderSchedule }[view];
@@ -564,6 +567,8 @@ async function loadPlansQuiet() {
 
 /* ---------- precreate ---------- */
 async function renderPrecreate() {
+  state.precreateTables = {};
+  state.precreateTablesError = {};
   const [schemas, plans] = await Promise.all([
     api('/api/precreate/schemas'),
     api('/api/precreate/plans?limit=100'),
@@ -580,15 +585,12 @@ async function renderPrecreate() {
   const op = canOperate();
   const schemaRows = state.precreateSchemas.map((x, i) => {
     const open = !!state.precreateExpanded[x.schema];
-    const tables = (x.tables || []).map(t => `
-      <div class="pc-schema-table">
-        <span class="mono">${esc(t.table)}</span><span class="pc-rule ${t.is_time ? '' : 'pc-rule-non-time'}">（${esc(t.rule || '未知')}）</span>
-      </div>`).join('') || '<div class="pc-schema-table muted">该库下无 RANGE 分区表</div>';
+    const tables = open ? precreateTablesHtml(x.schema) : '';
     return `
     <div class="pc-schema-item">
       <div class="pc-schema-row">
         <button type="button" class="pc-expand-btn" id="pc-expand-btn-${i}" aria-expanded="${open}" title="展开/收起表清单" onclick="togglePcSchemaExpand(${i})">${open ? '▾' : '▸'}</button>
-        <input type="checkbox" aria-label="选择 ${esc(x.schema)}" ${state.precreateSelected[x.schema] ? 'checked' : ''} ${op ? '' : 'disabled'} onchange="togglePcSchema(${i}, this.checked)" />
+        <input type="checkbox" class="pc-schema-check" data-schema="${esc(x.schema)}" aria-label="选择 ${esc(x.schema)}" ${state.precreateSelected[x.schema] ? 'checked' : ''} ${op ? '' : 'disabled'} onchange="togglePcSchema(${i}, this.checked)" />
         <span class="mono pc-schema-name" onclick="togglePcSchemaExpand(${i})">${esc(x.schema)}</span>
         <span class="muted">（${x.table_count} 张 RANGE 分区表）</span>
       </div>
@@ -639,6 +641,58 @@ async function renderPrecreate() {
   } else {
     state.precreateSelectedPlanId = null;
   }
+  state.precreateSchemas.forEach(x => {
+    if (state.precreateExpanded[x.schema] && !state.precreateTables[x.schema] && !state.precreateTablesLoading[x.schema] && !state.precreateTablesError[x.schema]) {
+      loadPrecreateSchemaTables(x.schema);
+    }
+  });
+}
+
+function precreateTablesHtml(schema) {
+  if (state.precreateTablesLoading[schema]) {
+    return '<div class="pc-schema-table muted">正在加载表信息…</div>';
+  }
+  if (state.precreateTablesError[schema]) {
+    return `<div class="pc-schema-table muted">加载失败：${esc(state.precreateTablesError[schema])} <button type="button" class="link-btn" onclick="retryPcSchemaTables('${esc(schema)}')">重试</button></div>`;
+  }
+  const list = state.precreateTables[schema];
+  if (!list) return '';
+  return list.map(t => {
+    const expr = (t.partition_expression || '').replace(/`/g, '').trim();
+    const label = `${t.rule || '未知'}${expr ? '，分区字段：' + expr : ''}`;
+    return `
+      <div class="pc-schema-table">
+        <span class="mono">${esc(t.table)}</span><span class="pc-rule ${t.is_time ? '' : 'pc-rule-non-time'}">（${esc(label)}）</span>
+      </div>`;
+  }).join('') || '<div class="pc-schema-table muted">该库下无 RANGE 分区表</div>';
+}
+
+function updatePcSchemaTablesEl(schema) {
+  const i = state.precreateSchemas.findIndex(x => x.schema === schema);
+  if (i < 0) return;
+  const el = document.getElementById('pc-schema-tables-' + i);
+  if (el) el.innerHTML = precreateTablesHtml(schema);
+}
+
+async function loadPrecreateSchemaTables(schema) {
+  if (state.precreateTables[schema] || state.precreateTablesLoading[schema]) return;
+  state.precreateTablesLoading[schema] = true;
+  delete state.precreateTablesError[schema];
+  updatePcSchemaTablesEl(schema);
+  try {
+    const tables = await api('/api/precreate/schemas/' + encodeURIComponent(schema) + '/tables');
+    state.precreateTables[schema] = tables || [];
+  } catch (e) {
+    state.precreateTablesError[schema] = e.message;
+  } finally {
+    state.precreateTablesLoading[schema] = false;
+    updatePcSchemaTablesEl(schema);
+  }
+}
+
+function retryPcSchemaTables(schema) {
+  delete state.precreateTablesError[schema];
+  loadPrecreateSchemaTables(schema);
 }
 
 function precreatePlanRowsHtml() {
@@ -665,8 +719,9 @@ function togglePcSchema(i, checked) {
 function togglePcSchemaExpand(i) {
   const sc = state.precreateSchemas[i];
   if (!sc) return;
-  const open = !state.precreateExpanded[sc.schema];
-  state.precreateExpanded[sc.schema] = open;
+  const schema = sc.schema;
+  const open = !state.precreateExpanded[schema];
+  state.precreateExpanded[schema] = open;
   const listEl = document.getElementById('pc-schema-tables-' + i);
   const btn = document.getElementById('pc-expand-btn-' + i);
   if (listEl) listEl.classList.toggle('pc-hidden', !open);
@@ -674,14 +729,24 @@ function togglePcSchemaExpand(i) {
     btn.textContent = open ? '▾' : '▸';
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
+  if (open) {
+    if (state.precreateTables[schema]) {
+      if (listEl) listEl.innerHTML = precreateTablesHtml(schema);
+    } else {
+      loadPrecreateSchemaTables(schema);
+    }
+  }
 }
 function setAllPcSchemas(checked) {
   state.precreateSchemas.forEach(x => { state.precreateSelected[x.schema] = checked; });
-  renderPrecreate().catch(err => toast(err.message, 'error'));
+  document.querySelectorAll('.pc-schema-check').forEach(el => { el.checked = checked; });
 }
 function invertPcSchemas() {
   state.precreateSchemas.forEach(x => { state.precreateSelected[x.schema] = !state.precreateSelected[x.schema]; });
-  renderPrecreate().catch(err => toast(err.message, 'error'));
+  document.querySelectorAll('.pc-schema-check').forEach(el => {
+    const schema = el.getAttribute('data-schema') || '';
+    if (schema in state.precreateSelected) el.checked = !!state.precreateSelected[schema];
+  });
 }
 
 async function generatePrecreatePlan() {

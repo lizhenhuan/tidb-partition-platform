@@ -229,3 +229,90 @@ func ListRangePartitionedTables(ctx context.Context, db *sql.DB, schemas []strin
 	}
 	return out, rows.Err()
 }
+
+// LoadRangeTables loads metadata for every RANGE / RANGE COLUMNS partitioned table in
+// one schema using a fixed number of bulk queries (instead of three queries per table).
+// Results are returned in table-name order; tables with no partitions are omitted from
+// Partitioned/Method/Expression in the same way as Load.
+func LoadRangeTables(ctx context.Context, db *sql.DB, schema string) ([]*TableMeta, error) {
+	tables, err := ListRangePartitionedTables(ctx, db, []string{schema})
+	if err != nil {
+		return nil, err
+	}
+	if len(tables) == 0 {
+		return nil, nil
+	}
+	byName := make(map[string]*TableMeta, len(tables))
+	order := make([]string, 0, len(tables))
+	nameArgs := make([]any, 0, len(tables))
+	for _, t := range tables {
+		m := &TableMeta{Schema: schema, Table: t.Table, Exists: true, Columns: map[string]ColumnMeta{}}
+		byName[t.Table] = m
+		order = append(order, t.Table)
+		nameArgs = append(nameArgs, t.Table)
+	}
+	in := placeholders(len(nameArgs))
+
+	colArgs := append([]any{schema}, nameArgs...)
+	colRows, err := db.QueryContext(ctx,
+		`SELECT table_name, column_name, data_type FROM information_schema.columns
+		 WHERE table_schema = ? AND table_name IN (`+in+`)
+		 ORDER BY table_name, ordinal_position`, colArgs...)
+	if err != nil {
+		return nil, err
+	}
+	for colRows.Next() {
+		var table, col, dt string
+		if err := colRows.Scan(&table, &col, &dt); err != nil {
+			colRows.Close()
+			return nil, err
+		}
+		if m := byName[table]; m != nil {
+			m.Columns[strings.ToLower(col)] = ColumnMeta{Name: col, DataType: strings.ToLower(dt)}
+		}
+	}
+	if err := colRows.Err(); err != nil {
+		colRows.Close()
+		return nil, err
+	}
+	colRows.Close()
+
+	partArgs := append([]any{schema}, nameArgs...)
+	partRows, err := db.QueryContext(ctx,
+		`SELECT table_name, partition_name, COALESCE(partition_method,''), COALESCE(partition_expression,''),
+		        COALESCE(partition_description,''), partition_ordinal_position, COALESCE(table_rows,0), COALESCE(tidb_partition_id,0)
+		 FROM information_schema.partitions
+		 WHERE table_schema = ? AND table_name IN (`+in+`) AND partition_name IS NOT NULL
+		 ORDER BY table_name, partition_ordinal_position`, partArgs...)
+	if err != nil {
+		return nil, err
+	}
+	for partRows.Next() {
+		var table string
+		var p PartitionMeta
+		if err := partRows.Scan(&table, &p.Name, &p.Method, &p.Expression, &p.Description, &p.Ordinal, &p.Rows, &p.PartitionID); err != nil {
+			partRows.Close()
+			return nil, err
+		}
+		if m := byName[table]; m != nil {
+			m.Partitions = append(m.Partitions, p)
+		}
+	}
+	if err := partRows.Err(); err != nil {
+		partRows.Close()
+		return nil, err
+	}
+	partRows.Close()
+
+	out := make([]*TableMeta, 0, len(order))
+	for _, name := range order {
+		m := byName[name]
+		if len(m.Partitions) > 0 {
+			m.Partitioned = true
+			m.Method = m.Partitions[0].Method
+			m.Expression = m.Partitions[0].Expression
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}

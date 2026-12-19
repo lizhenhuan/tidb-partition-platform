@@ -1,4 +1,5 @@
 #!/bin/sh
-BASE="/Users/zhenhuan.li/.loop/agents/agt_bt489i47q6yitf/sessions/b610a7ce91f6a329690dbe46de1ab837/tidb-partition-platform"
+BASE="$(cd "$(dirname "$0")/.." && pwd)"
 export ADDR="${ADDR:-:18080}"
+mkdir -p "$BASE/bin"
 exec "$BASE/bin/partition-platform" >> "$BASE/server.log" 2>&1
