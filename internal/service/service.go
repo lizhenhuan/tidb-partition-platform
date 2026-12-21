@@ -135,13 +135,11 @@ func (s *Service) Confirm(ctx context.Context, planID int64, operator string) (*
 	if plan.Status != "pending_confirm" {
 		return nil, fmt.Errorf("计划当前状态为 %s，只有待确认的计划可以执行", plan.Status)
 	}
-	for _, it := range plan.Items {
-		if it.ActionOrDefault() == planner.ActionAdd {
-			msg := "该计划包含旧版预创建项，预创建已拆分至独立页面，请重新生成清理计划"
-			_ = s.Store.SetPlanStatus(ctx, plan.ID, "expired", msg)
-			s.Store.AddAudit(ctx, operator, "execute_plan_rejected", plan.PlanNo, "legacy add item present")
-			return nil, errors.New(msg)
-		}
+	if hasLegacyAddItem(plan.Items) {
+		msg := "该计划包含旧版预创建项，预创建已拆分至独立页面，请重新生成清理计划"
+		_ = s.Store.SetPlanStatus(ctx, plan.ID, "expired", msg)
+		s.Store.AddAudit(ctx, operator, "execute_plan_rejected", plan.PlanNo, "legacy add item present")
+		return nil, errors.New(msg)
 	}
 
 	lockName := "cluster_ddl"
@@ -155,9 +153,14 @@ func (s *Service) Confirm(ctx context.Context, planID int64, operator string) (*
 	}
 	defer s.Store.ReleaseLock(context.Background(), lockName, owner)
 
-	now := time.Now().In(s.Loc)
+	now := s.planBaseTime(plan)
 	fresh := make([]model.Item, len(plan.Items))
 	for i, it := range plan.Items {
+		if it.Status != "pending" {
+			// 已执行（逐表执行）或已跳过的条目保持原状态，不重新规划
+			fresh[i] = it
+			continue
+		}
 		cfg, err := s.Store.GetConfigByTable(ctx, it.TableSchema, it.TableName)
 		if err != nil {
 			msg := fmt.Sprintf("配置已删除或不存在: %s.%s", it.TableSchema, it.TableName)
@@ -168,7 +171,8 @@ func (s *Service) Confirm(ctx context.Context, planID int64, operator string) (*
 		fresh[i] = replanForConfirm(it, *cfg, meta, err, now, s.Loc)
 	}
 
-	items, expired := reconcile(plan.Items, fresh, plan.SnapshotHash)
+	// 以当前仍待执行的条目计算快照，兼容逐表执行后继续批量执行剩余条目
+	items, expired := reconcile(plan.Items, fresh, planner.SnapshotHash(plan.Items))
 	if expired {
 		_ = s.Store.SetPlanStatus(ctx, plan.ID, "expired", "分区元数据已变化（可能被其他操作修改），请重新生成清理计划")
 		s.Store.AddAudit(ctx, operator, "execute_plan_rejected", plan.PlanNo, "partition metadata changed since preview")
@@ -189,7 +193,6 @@ func (s *Service) Confirm(ctx context.Context, planID int64, operator string) (*
 	}
 
 	successCount, failCount, execCount := 0, 0, 0
-	var errMsgs []string
 	for i := range items {
 		it := &items[i]
 		if it.Status != "pending" {
@@ -207,7 +210,6 @@ func (s *Service) Confirm(ctx context.Context, planID int64, operator string) (*
 			status = "failed"
 			errMsg = execErr.Error()
 			failCount++
-			errMsgs = append(errMsgs, fmt.Sprintf("%s.%s: %s", it.TableSchema, it.TableName, errMsg))
 		} else {
 			successCount++
 		}
@@ -234,20 +236,210 @@ func (s *Service) Confirm(ctx context.Context, planID int64, operator string) (*
 		_ = s.Store.SetPlanStatus(ctx, plan.ID, "pending_confirm", "")
 		return nil, errors.New("计划中没有可执行的 SQL")
 	}
+	if err := s.finalizePlanIfDone(ctx, plan.ID); err != nil {
+		return nil, err
+	}
+	s.Store.AddAudit(ctx, operator, "execute_plan", plan.PlanNo,
+		fmt.Sprintf("tables=%d success=%d failed=%d", execCount, successCount, failCount))
+	return s.Store.GetPlan(ctx, plan.ID)
+}
+
+func hasLegacyAddItem(items []model.Item) bool {
+	for _, it := range items {
+		if it.ActionOrDefault() == planner.ActionAdd {
+			return true
+		}
+	}
+	return false
+}
+
+// planBaseTime freezes the re-plan evaluation time at plan creation, so a plan
+// generated for review/approval (or executed table-by-table later) keeps the same
+// retention cutoff and is not spuriously invalidated just because time has passed.
+func (s *Service) planBaseTime(plan *model.Plan) time.Time {
+	if t, err := time.ParseInLocation(store.TimeLayout, plan.CreatedAt, s.Loc); err == nil {
+		return t.In(s.Loc)
+	}
+	return time.Now().In(s.Loc)
+}
+
+// itemExecutable reports whether the freshly replanned item still matches the stored
+// pending drop item (same SQL and partition list), so per-table execution is safe.
+func itemExecutable(stored, fresh model.Item) bool {
+	if stored.ActionOrDefault() != planner.ActionDrop || fresh.ActionOrDefault() != planner.ActionDrop {
+		return false
+	}
+	if fresh.Status != "pending" || strings.TrimSpace(fresh.SQLText) == "" {
+		return false
+	}
+	if fresh.SQLText != stored.SQLText || fresh.PartitionCount != stored.PartitionCount {
+		return false
+	}
+	if len(fresh.Partitions) != len(stored.Partitions) {
+		return false
+	}
+	for i := range fresh.Partitions {
+		if fresh.Partitions[i].Name != stored.Partitions[i].Name {
+			return false
+		}
+	}
+	return true
+}
+
+// ExecuteItem runs the drop DDL of a single pending table item of a plan, so partitions
+// can be deleted table-by-table across time to avoid concentrated GC pressure.
+// The plan stays pending_confirm until no pending item remains, then is finalized.
+func (s *Service) ExecuteItem(ctx context.Context, planID, itemID int64, operator string) (*model.Plan, error) {
+	plan, err := s.Store.GetPlan(ctx, planID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, errors.New("计划不存在")
+		}
+		return nil, err
+	}
+	if plan.Status != "pending_confirm" {
+		return nil, fmt.Errorf("计划当前状态为 %s，只有待确认的计划可以执行", plan.Status)
+	}
+	if hasLegacyAddItem(plan.Items) {
+		msg := "该计划包含旧版预创建项，预创建已拆分至独立页面，请重新生成清理计划"
+		_ = s.Store.SetPlanStatus(ctx, plan.ID, "expired", msg)
+		s.Store.AddAudit(ctx, operator, "execute_plan_rejected", plan.PlanNo, "legacy add item present")
+		return nil, errors.New(msg)
+	}
+	var target *model.Item
+	for i := range plan.Items {
+		if plan.Items[i].ID == itemID {
+			target = &plan.Items[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, errors.New("计划明细不存在")
+	}
+	if target.ActionOrDefault() != planner.ActionDrop {
+		return nil, errors.New("该明细不是过期分区清理项")
+	}
+	if target.Status != "pending" {
+		return nil, fmt.Errorf("该表当前状态为 %s，不可重复执行", target.Status)
+	}
+	if strings.TrimSpace(target.SQLText) == "" {
+		return nil, errors.New("该表没有可执行的 SQL")
+	}
+
+	lockName := "cluster_ddl"
+	owner := fmt.Sprintf("%s@%s:%d", operator, plan.PlanNo, time.Now().UnixNano())
+	ok, err := s.Store.AcquireLock(ctx, lockName, owner, 120*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errors.New("已有清理或预创建任务正在执行，请稍后再试")
+	}
+	defer s.Store.ReleaseLock(context.Background(), lockName, owner)
+
+	now := s.planBaseTime(plan)
+	cfg, cfgErr := s.Store.GetConfigByTable(ctx, target.TableSchema, target.TableName)
+	var fresh model.Item
+	if cfgErr != nil {
+		msg := fmt.Sprintf("配置已删除或不存在: %s.%s", target.TableSchema, target.TableName)
+		_ = s.Store.UpdateItemResult(ctx, target.ID, "expired", msg, 0)
+		s.Store.AddAudit(ctx, operator, "execute_plan_item_rejected", plan.PlanNo,
+			fmt.Sprintf("table=%s.%s reason=config missing", target.TableSchema, target.TableName))
+		_ = s.finalizePlanIfDone(ctx, plan.ID)
+		return nil, errors.New(msg)
+	}
+	meta, metaErr := tidbmeta.Load(ctx, s.DB, target.TableSchema, target.TableName)
+	fresh = replanForConfirm(*target, *cfg, meta, metaErr, now, s.Loc)
+	if !itemExecutable(*target, fresh) {
+		msg := "分区元数据已变化，该表不可执行，请重新生成清理计划"
+		if fresh.Note != "" {
+			msg = "分区元数据已变化，该表不可执行（" + fresh.Note + "），请重新生成清理计划"
+		}
+		_ = s.Store.UpdateItemResult(ctx, target.ID, "expired", msg, 0)
+		s.Store.AddAudit(ctx, operator, "execute_plan_item_rejected", plan.PlanNo,
+			fmt.Sprintf("table=%s.%s reason=metadata changed", target.TableSchema, target.TableName))
+		_ = s.finalizePlanIfDone(ctx, plan.ID)
+		return nil, errors.New(msg)
+	}
+
+	start := time.Now()
+	execCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	_, execErr := s.DB.ExecContext(execCtx, target.SQLText)
+	cancel()
+	dur := time.Since(start).Milliseconds()
+	status, errMsg := "success", ""
+	if execErr != nil {
+		status = "failed"
+		errMsg = execErr.Error()
+	}
+	s.Log.Info("partition ddl",
+		"plan_no", plan.PlanNo, "action", target.ActionOrDefault(), "trigger", "manual", "schema", target.TableSchema, "table", target.TableName,
+		"sql", target.SQLText, "status", status, "duration_ms", dur, "error", errMsg)
+	if err := s.Store.UpdateItemResult(ctx, target.ID, status, errMsg, dur); err != nil {
+		s.Log.Error("update item result failed", "item_id", target.ID, "error", err)
+	}
+	if err := s.Store.AddExecutionLog(ctx, &model.ExecutionLog{
+		PlanID: plan.ID, ItemID: target.ID, TriggerType: "manual",
+		TableSchema: target.TableSchema, TableName: target.TableName, SQLText: target.SQLText,
+		Status: status, AffectedPartitions: target.PartitionCount, Error: errMsg, DurationMs: dur,
+	}); err != nil {
+		s.Log.Error("write execution log failed", "plan_id", plan.ID, "error", err)
+	}
+	if err := s.finalizePlanIfDone(ctx, planID); err != nil {
+		return nil, err
+	}
+	s.Store.AddAudit(ctx, operator, "execute_plan_item", plan.PlanNo,
+		fmt.Sprintf("table=%s.%s status=%s duration_ms=%d", target.TableSchema, target.TableName, status, dur))
+	return s.Store.GetPlan(ctx, plan.ID)
+}
+
+// finalizePlanIfDone sets the plan's final status once no pending items remain.
+func (s *Service) finalizePlanIfDone(ctx context.Context, planID int64) error {
+	plan, err := s.Store.GetPlan(ctx, planID)
+	if err != nil {
+		return err
+	}
+	if plan.Status != "pending_confirm" {
+		return nil
+	}
+	pending, success, failed, expired := 0, 0, 0, 0
+	var errMsgs []string
+	for _, it := range plan.Items {
+		switch it.Status {
+		case "pending":
+			pending++
+		case "success":
+			success++
+		case "failed":
+			failed++
+			if it.Error != "" {
+				errMsgs = append(errMsgs, fmt.Sprintf("%s.%s: %s", it.TableSchema, it.TableName, it.Error))
+			}
+		case "expired":
+			expired++
+			if it.Error != "" {
+				errMsgs = append(errMsgs, fmt.Sprintf("%s.%s: %s", it.TableSchema, it.TableName, it.Error))
+			}
+		}
+	}
+	if pending > 0 {
+		return nil
+	}
 	finalStatus := "success"
-	if failCount > 0 {
-		if successCount > 0 {
+	if failed > 0 {
+		if success > 0 {
 			finalStatus = "partial"
 		} else {
 			finalStatus = "failed"
 		}
+	} else if expired > 0 {
+		if success > 0 {
+			finalStatus = "partial"
+		} else {
+			finalStatus = "expired"
+		}
 	}
-	if err := s.Store.SetPlanFinished(ctx, plan.ID, finalStatus, strings.Join(errMsgs, "; ")); err != nil {
-		return nil, err
-	}
-	s.Store.AddAudit(ctx, operator, "execute_plan", plan.PlanNo,
-		fmt.Sprintf("tables=%d success=%d failed=%d status=%s", execCount, successCount, failCount, finalStatus))
-	return s.Store.GetPlan(ctx, plan.ID)
+	return s.Store.SetPlanFinished(ctx, planID, finalStatus, strings.Join(errMsgs, "; "))
 }
 
 // reorganizeSupport caches SELECT VERSION() once so previews/confirms do not query it per table.
