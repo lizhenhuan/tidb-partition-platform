@@ -76,6 +76,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o par
 - 过期判定：分区上界（开区间）`<= now - retention_days` 才删除；`MAXVALUE` 永不删除；至少保留 1 个分区；只删除连续前缀的过期分区。
 - 保留天数与分区粒度：日分区保留 180~181 天；周分区保留 30~37 天（约 5 个完整周）；月分区保留 180~210 天（约 7 个月）。
 - 确认执行时重新读取元数据并对比 `snapshot_hash`，分区发生变化则计划置为 `expired` 要求重新生成。
+- 清理计划支持逐表手动执行（`POST /api/plans/{id}/items/{itemId}/execute`）：生成计划后每张待执行表可单独点击「执行此表」，分时删除以减少集中 DROP PARTITION 对 GC 的影响；单表执行前重新校验该表元数据与 SQL/分区列表一致，元数据变化的表单独标记 `expired`；计划在所有待执行表处理完后自动汇总为最终状态。
 - 执行前获取 TiDB 租约锁 `cluster_lock`，防止并发/多副本重复执行。
 - 前端不提交任意 SQL，所有 DDL 由后端校验标识符后生成；前端仅提交计划 ID 确认。
 - 预创建分区（独立功能）：不再使用保留策略配置，也无预创建配置表；独立「预创建分区」页面现场勾选数据库（默认全选集群内可选库，可取消）并输入目标日期，扫描所选库下全部 RANGE / RANGE COLUMNS 时间分区表（忽略 HASH / LIST），自动识别时间语义与日/周/月/年粒度，按时间跨度补齐缺失分区且不限制数量。无 MAXVALUE 用 `ADD PARTITION`；空 MAXVALUE 用 `REORGANIZE PARTITION`（TiDB v7.0+）；MAXVALUE 有数据/不支持则 `skipped`。生成待确认计划，人工确认时校验快照，与删除共用 `cluster_ddl` 锁；审计动作为 `precreate_*`，日志通过 `execution_log.plan_type='precreate'` 区分。详见 `docs/precreate-partition-design.md`。
@@ -85,7 +86,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o par
 
 - 认证：`POST /api/login`、`POST /api/logout`、`GET /api/me`
 - 配置：`GET/POST /api/configs`、`PUT/DELETE /api/configs/{id}`、`POST /api/configs/{id}/toggle`
-- 清理计划：`POST /api/plans/preview`、`GET /api/plans`、`GET /api/plans/{id}`、`POST /api/plans/{id}/confirm`、`POST /api/plans/{id}/cancel`、`GET /api/plans/{id}/logs`
+- 清理计划：`POST /api/plans/preview`、`GET /api/plans`、`GET /api/plans/{id}`、`POST /api/plans/{id}/items/{itemId}/execute`、`POST /api/plans/{id}/confirm`、`POST /api/plans/{id}/cancel`、`GET /api/plans/{id}/logs`
 - 预创建：`GET /api/precreate/schemas`、`GET /api/precreate/schemas/{schema}/tables`、`POST /api/precreate/plans/preview`、`GET /api/precreate/plans`、`GET /api/precreate/plans/{id}`、`POST /api/precreate/plans/{id}/confirm`、`POST /api/precreate/plans/{id}/cancel`、`GET /api/precreate/plans/{id}/logs`
 - 日志：`GET /api/logs?plan_type=drop|precreate`、`GET /api/audits`
 - 调度：`GET/PUT /api/schedule`、`POST /api/schedule/trigger`

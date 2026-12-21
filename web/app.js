@@ -443,7 +443,11 @@ function renderPlanDetail() {
               ${it.duration_ms ? `<span>耗时 ${it.duration_ms} ms</span>` : ''}
             </div>
           </div>
-          ${badge(it.status)}
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            ${badge(it.status)}
+            ${op && p.status === 'pending_confirm' && it.status === 'pending' && !isAdd && it.sql_text
+              ? `<button class="btn btn-danger btn-sm" onclick="openItemExecuteModal(${p.id}, ${it.id})">执行此表</button>` : ''}
+          </div>
         </div>
         <div class="item-body">
           ${it.note ? `<div class="note-line">${esc(it.note)}</div>` : ''}
@@ -463,7 +467,7 @@ function renderPlanDetail() {
       <td>${esc(l.error || '-')}</td>
     </tr>`).join('');
   let banner = '';
-  if (p.status === 'pending_confirm') banner = `<div class="banner banner-warn">计划待人工确认：请仔细核对下方分区范围与 SQL，确认无误后点击「确认执行」。</div>`;
+  if (p.status === 'pending_confirm') banner = `<div class="banner banner-warn">计划待人工确认：可逐表点击「执行此表」分时按需删除，减少集中 DROP PARTITION 对 GC 的影响；也可点击「确认执行」一次执行全部剩余表。执行前请核对分区范围与 SQL。</div>`;
   if (p.status === 'dry_run') banner = `<div class="banner banner-info">试运行（dry_run）计划：仅生成 SQL 并记录日志，不会执行 DDL。</div>`;
   if (p.status === 'expired') banner = `<div class="banner banner-danger">计划已失效：${esc(p.error || '预览后分区元数据发生变化，请重新生成计划')}</div>`;
   if (p.status === 'cancelled') banner = `<div class="banner banner-info">计划已取消，未执行任何 DDL。</div>`;
@@ -513,6 +517,44 @@ function fallbackCopy(text) {
   ta.remove();
 }
 
+function openItemExecuteModal(planId, itemId) {
+  const p = state.planDetail;
+  if (!p) return;
+  const it = (p.items || []).find(x => x.id === itemId);
+  if (!it) return;
+  showModal(`
+    <div class="modal modal-wide">
+      <div class="modal-head"><h3>确认执行单表删除</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
+      <div class="modal-body">
+        <div class="banner banner-danger">确认后将仅对表 <b class="mono">${esc(it.table_schema)}.${esc(it.table_name)}</b> 执行以下 DROP PARTITION SQL（删除 ${it.partition_count} 个过期分区），被删除分区的数据<b>不可恢复</b>，请再次确认分区范围与 SQL 无误！</div>
+        <div class="sql-list"><div class="sql-box"><code>${esc(it.sql_text)}</code></div></div>
+        <div class="help-text">执行后其他表仍保持待执行状态，可稍后按需逐个执行；同一时刻仅允许一个清理任务执行。</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn btn-danger" id="item-exec-btn" onclick="doExecutePlanItem(${planId}, ${itemId})">确认执行此表</button>
+      </div>
+    </div>`);
+}
+
+async function doExecutePlanItem(planId, itemId) {
+  const btn = document.getElementById('item-exec-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '执行中...'; }
+  try {
+    await api(`/api/plans/${planId}/items/${itemId}/execute`, { method: 'POST' });
+    closeModal();
+    toast('该表清理执行完成', 'success');
+    state.selectedPlanId = planId;
+    navigate('plans');
+  } catch (e) {
+    closeModal();
+    toast(e.message, 'error');
+    state.selectedPlanId = planId;
+    loadPlanDetail(planId).catch(() => {});
+    loadPlansQuiet();
+  }
+}
+
 function openConfirmModal(id) {
   const p = state.planDetail;
   if (!p) return;
@@ -520,9 +562,9 @@ function openConfirmModal(id) {
     <div class="sql-box"><code>${esc(it.sql_text)}</code></div>`).join('');
   showModal(`
     <div class="modal modal-wide">
-      <div class="modal-head"><h3>确认执行清理计划</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
+      <div class="modal-head"><h3>确认执行全部剩余表</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
       <div class="modal-body">
-        <div class="banner banner-danger">确认后将真实执行以下 SQL（DROP PARTITION 清理过期分区），被删除分区的数据<b>不可恢复</b>，请再次确认分区范围与保留天数无误！</div>
+        <div class="banner banner-danger">确认后将一次真实执行以下全部剩余表的 SQL（DROP PARTITION 清理过期分区），集中删除可能对 GC 造成压力，建议优先使用「执行此表」分时执行。被删除分区的数据<b>不可恢复</b>，请再次确认分区范围与保留天数无误！</div>
         <div class="sql-list">${stmts || '<div class="empty">没有可执行 SQL</div>'}</div>
       </div>
       <div class="modal-foot">

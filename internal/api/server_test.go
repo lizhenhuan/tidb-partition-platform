@@ -120,6 +120,12 @@ func TestRoutesEnforceRBACBeforeHandlers(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, requestWithCookie(http.MethodPost, "/api/plans/1/items/2/execute", testToken(t, "viewer")))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer executing plan item must be forbidden: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, requestWithCookie(http.MethodPost, "/api/precreate/plans/preview", testToken(t, "viewer")))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("viewer previewing precreate plan must be forbidden: %d %s", rec.Code, rec.Body.String())

@@ -113,6 +113,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/plans", s.auth("viewer", s.listPlans))
 	mux.HandleFunc("GET /api/plans/{id}", s.auth("viewer", s.getPlan))
 	mux.HandleFunc("POST /api/plans/{id}/confirm", s.auth("operator", s.confirmPlan))
+	mux.HandleFunc("POST /api/plans/{id}/items/{itemId}/execute", s.auth("operator", s.executePlanItem))
 	mux.HandleFunc("POST /api/plans/{id}/cancel", s.auth("operator", s.cancelPlan))
 	mux.HandleFunc("GET /api/plans/{id}/logs", s.auth("viewer", s.planLogs))
 
@@ -428,6 +429,25 @@ func (s *Server) confirmPlan(w http.ResponseWriter, r *http.Request, u *Claims) 
 		return
 	}
 	plan, err := s.svc.Confirm(r.Context(), id, u.Username)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) executePlanItem(w http.ResponseWriter, r *http.Request, u *Claims) {
+	planID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "无效的计划 ID")
+		return
+	}
+	itemID, err := strconv.ParseInt(r.PathValue("itemId"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "无效的计划明细 ID")
+		return
+	}
+	plan, err := s.svc.ExecuteItem(r.Context(), planID, itemID, u.Username)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
