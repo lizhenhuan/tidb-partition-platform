@@ -6,6 +6,39 @@ import (
 	"time"
 )
 
+func TestEscapeLikeKeyword(t *testing.T) {
+	cases := map[string]string{
+		"abc":     "abc",
+		"a%b_c!d": "a!%b!_c!!d",
+		"":        "",
+	}
+	for in, want := range cases {
+		if got := escapeLikeKeyword(in); got != want {
+			t.Fatalf("escapeLikeKeyword(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestConfigFilterClause(t *testing.T) {
+	if clause, args := configFilterClause("", ""); clause != "" || len(args) != 0 {
+		t.Fatalf("empty filter = %q %v", clause, args)
+	}
+	clause, args := configFilterClause("cy3_nwm", "Way%Bill")
+	if clause != " WHERE table_schema = ? AND LOWER(table_name) LIKE ? ESCAPE '!'" {
+		t.Fatalf("clause = %q", clause)
+	}
+	if len(args) != 2 || args[0] != "cy3_nwm" || args[1] != "%way!%bill%" {
+		t.Fatalf("args = %#v", args)
+	}
+	clause, args = configFilterClause("", "OMS_WAYBILL")
+	if clause != " WHERE LOWER(table_name) LIKE ? ESCAPE '!'" {
+		t.Fatalf("table-only clause = %q", clause)
+	}
+	if len(args) != 1 || args[0] != "%oms!_waybill%" {
+		t.Fatalf("table-only args = %#v", args)
+	}
+}
+
 func TestStoreTimeFormatting(t *testing.T) {
 	sh, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {

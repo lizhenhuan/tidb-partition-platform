@@ -2,6 +2,11 @@ const state = {
   user: null,
   view: 'overview',
   configs: [],
+  configTotal: 0,
+  configPage: 1,
+  configPageSize: 20,
+  configSchemas: [],
+  configFilter: { schema: '', table: '' },
   plans: [],
   selectedPlanId: null,
   planDetail: null,
@@ -127,8 +132,16 @@ function hidePageLoading(seq) {
 }
 
 async function navigate(view) {
+  const prevView = state.view;
   const seq = ++navSeq;
   state.view = view;
+  // 从其他页面首次进入配置管理页时，恢复默认的「全部表 + 每页 20 条」；
+  // 页内操作（搜索、翻页、保存/启停/删除后的刷新）保持当前筛选与分页条件。
+  if (view === 'configs' && prevView !== 'configs') {
+    state.configFilter = { schema: '', table: '' };
+    state.configPage = 1;
+    state.configPageSize = 20;
+  }
   document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
   const titles = { overview: '总览', configs: '配置管理', plans: '清理计划', precreate: '预创建分区', logs: '执行日志', schedule: '定时任务' };
   const title = titles[view] || view;
@@ -211,7 +224,69 @@ function openPlanById(id) {
 
 /* ---------- configs ---------- */
 async function loadConfigs() {
-  state.configs = await api('/api/configs');
+  const q = new URLSearchParams();
+  q.set('page', String(state.configPage));
+  q.set('page_size', String(state.configPageSize));
+  if (state.configFilter.schema) q.set('schema', state.configFilter.schema);
+  if (state.configFilter.table) q.set('table', state.configFilter.table);
+  const data = await api('/api/configs?' + q.toString());
+  const total = data.total || 0;
+  const pages = Math.max(1, Math.ceil(total / state.configPageSize));
+  if (state.configPage > pages) {
+    // 删除最后一页的最后一条数据后，自动回退到仍有数据的最后一页
+    state.configPage = pages;
+    return loadConfigs();
+  }
+  state.configs = data.items || [];
+  state.configTotal = total;
+  state.configSchemas = data.schemas || [];
+}
+
+const CONFIG_PAGE_SIZES = [20, 50, 100, 200];
+
+function configPages(total, pageSize) {
+  return Math.max(1, Math.ceil(total / pageSize));
+}
+
+function configPageNumbers(page, pages) {
+  const nums = [];
+  let start = Math.max(1, page - 2);
+  let end = Math.min(pages, start + 4);
+  start = Math.max(1, end - 4);
+  for (let i = start; i <= end; i++) nums.push(i);
+  return nums;
+}
+
+function applyConfigSearch() {
+  const schemaEl = document.getElementById('cfg-schema');
+  const tableEl = document.getElementById('cfg-table');
+  state.configFilter = {
+    schema: schemaEl ? schemaEl.value : '',
+    table: tableEl ? tableEl.value.trim() : '',
+  };
+  state.configPage = 1;
+  navigate('configs');
+}
+
+function resetConfigSearch() {
+  state.configFilter = { schema: '', table: '' };
+  state.configPage = 1;
+  navigate('configs');
+}
+
+function setConfigPageSize(size) {
+  const n = parseInt(size, 10);
+  state.configPageSize = CONFIG_PAGE_SIZES.includes(n) ? n : 20;
+  state.configPage = 1;
+  navigate('configs');
+}
+
+function goConfigPage(page) {
+  const pages = configPages(state.configTotal, state.configPageSize);
+  const target = Math.min(Math.max(1, page), pages);
+  if (target === state.configPage) return;
+  state.configPage = target;
+  navigate('configs');
 }
 
 function intervalLabel(v) {
@@ -226,6 +301,14 @@ async function renderConfigs() {
   if (state.view !== 'configs') return;
   const box = document.getElementById('content');
   const op = canOperate();
+  const total = state.configTotal;
+  const page = state.configPage;
+  const pages = configPages(total, state.configPageSize);
+  const hasFilter = !!(state.configFilter.schema || state.configFilter.table);
+  const schemaOptions = state.configSchemas.slice();
+  if (state.configFilter.schema && !schemaOptions.includes(state.configFilter.schema)) {
+    schemaOptions.unshift(state.configFilter.schema);
+  }
   const rows = state.configs.map(c => `
     <tr>
       <td>${c.id}</td>
@@ -246,15 +329,46 @@ async function renderConfigs() {
         ${op ? `<button class="link-btn" onclick="openConfigModal(${c.id})">编辑</button><button class="link-btn danger" onclick="askDeleteConfig(${c.id})">删除</button>` : '<span class="muted">只读</span>'}
       </td>
     </tr>`).join('');
+  const emptyText = hasFilter
+    ? '没有符合条件的配置，请调整数据库或表名后重试'
+    : '暂无配置，请点击右上角「新增配置」';
+  const startNo = total === 0 ? 0 : (page - 1) * state.configPageSize + 1;
+  const endNo = Math.min(total, page * state.configPageSize);
+  const pageSizeOptions = CONFIG_PAGE_SIZES.map(n =>
+    `<option value="${n}" ${state.configPageSize === n ? 'selected' : ''}>${n} 条/页</option>`).join('');
+  const pageNums = configPageNumbers(page, pages).map(n =>
+    `<button class="btn btn-sm ${n === page ? 'btn-primary' : ''}" onclick="goConfigPage(${n})">${n}</button>`).join('');
   box.innerHTML = `
     <div class="banner banner-info">配置表存储于 <span class="mono">partition_admin.partition_retention_config</span>，仅用于过期分区清理。分区过期判定：分区上界 ≤ 当前时间 − 保留天数（整个分区数据都已过期才删除），MAXVALUE 分区永不删除。分区预创建已拆分至独立「预创建分区」页面，由人工选择数据库和目标日期后生成计划并确认执行。</div>
     <div class="panel">
-      <div class="panel-head"><h2>保留策略配置表</h2><span class="muted">共 ${state.configs.length} 条</span></div>
+      <div class="panel-head"><h2>保留策略配置表</h2><span class="muted">共 ${total} 条${hasFilter ? '（已筛选）' : ''}</span></div>
+      <div class="filter-bar">
+        <label class="filter-item">数据库
+          <select id="cfg-schema">
+            <option value="">全部数据库</option>
+            ${schemaOptions.map(s => `<option value="${esc(s)}" ${state.configFilter.schema === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+          </select>
+        </label>
+        <label class="filter-item filter-grow">表名
+          <input id="cfg-table" value="${esc(state.configFilter.table)}" placeholder="输入表名搜索（不区分大小写，留空表示全部）" onkeydown="if (event.key === 'Enter') { event.preventDefault(); applyConfigSearch(); }" />
+        </label>
+        <button class="btn btn-primary" onclick="applyConfigSearch()">搜索</button>
+        <button class="btn" onclick="resetConfigSearch()">重置</button>
+      </div>
       <div class="panel-body no-pad table-wrap">
         <table>
           <thead><tr><th>ID</th><th>数据库</th><th>表名</th><th>保留天数</th><th>时间类型</th><th>单次上限</th><th>启用</th><th>备注</th><th>更新</th><th>操作</th></tr></thead>
-          <tbody>${rows || '<tr><td colspan="10" class="empty">暂无配置，请点击右上角「新增配置」</td></tr>'}</tbody>
+          <tbody>${rows || `<tr><td colspan="10" class="empty">${emptyText}</td></tr>`}</tbody>
         </table>
+      </div>
+      <div class="pager">
+        <div class="pager-info muted">共 <b>${total}</b> 条${total > 0 ? `，当前显示第 ${startNo}~${endNo} 条` : ''}，第 ${page} / ${pages} 页</div>
+        <div class="pager-controls">
+          <select class="pager-size" onchange="setConfigPageSize(this.value)" title="每页条数">${pageSizeOptions}</select>
+          <button class="btn btn-sm" ${page <= 1 ? 'disabled' : ''} onclick="goConfigPage(${page - 1})">上一页</button>
+          ${pageNums}
+          <button class="btn btn-sm" ${page >= pages ? 'disabled' : ''} onclick="goConfigPage(${page + 1})">下一页</button>
+        </div>
       </div>
     </div>`;
 }
