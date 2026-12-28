@@ -214,6 +214,96 @@ func (s *Store) ListConfigs(ctx context.Context, onlyEnabled bool) ([]model.Conf
 	return out, rows.Err()
 }
 
+// ConfigPageQuery 用于保留策略配置表的分页与条件查询。
+type ConfigPageQuery struct {
+	Schema   string
+	Table    string
+	Page     int
+	PageSize int
+}
+
+const (
+	DefaultConfigPageSize = 20
+	MaxConfigPageSize     = 200
+)
+
+// escapeLikeKeyword 转义 LIKE 通配符，使用 '!' 作为 ESCAPE 字符。
+func escapeLikeKeyword(s string) string {
+	r := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+	return r.Replace(s)
+}
+
+func configFilterClause(schema, table string) (string, []any) {
+	var where []string
+	var args []any
+	if schema != "" {
+		where = append(where, "table_schema = ?")
+		args = append(args, schema)
+	}
+	if table != "" {
+		where = append(where, "LOWER(table_name) LIKE ? ESCAPE '!'")
+		args = append(args, "%"+strings.ToLower(escapeLikeKeyword(table))+"%")
+	}
+	if len(where) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(where, " AND "), args
+}
+
+// ListConfigsPaged 按数据库（精确）和表名（不区分大小写子串）+ 分页返回配置。
+func (s *Store) ListConfigsPaged(ctx context.Context, q ConfigPageQuery) ([]model.Config, int64, error) {
+	whereSQL, args := configFilterClause(strings.TrimSpace(q.Schema), strings.TrimSpace(q.Table))
+	var total int64
+	if err := s.DB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM partition_admin.partition_retention_config"+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	pageSize := q.PageSize
+	if pageSize <= 0 {
+		pageSize = DefaultConfigPageSize
+	}
+	page := q.Page
+	if page <= 0 {
+		page = 1
+	}
+	offset := (page - 1) * pageSize
+	listArgs := append(append([]any{}, args...), pageSize, offset)
+	rows, err := s.DB.QueryContext(ctx,
+		"SELECT "+configCols+" FROM partition_admin.partition_retention_config"+whereSQL+" ORDER BY id LIMIT ? OFFSET ?", listArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out []model.Config
+	for rows.Next() {
+		c, err := scanConfig(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, *c)
+	}
+	return out, total, rows.Err()
+}
+
+// ListConfigSchemas 返回配置表中出现过的全部数据库名，供下拉筛选使用。
+func (s *Store) ListConfigSchemas(ctx context.Context) ([]string, error) {
+	rows, err := s.DB.QueryContext(ctx,
+		"SELECT DISTINCT table_schema FROM partition_admin.partition_retention_config ORDER BY table_schema")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var schema string
+		if err := rows.Scan(&schema); err != nil {
+			return nil, err
+		}
+		out = append(out, schema)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) GetConfig(ctx context.Context, id int64) (*model.Config, error) {
 	row := s.DB.QueryRowContext(ctx, "SELECT "+configCols+" FROM partition_admin.partition_retention_config WHERE id = ?", id)
 	return scanConfig(row)

@@ -40,6 +40,25 @@ func requestWithCookie(method, target, token string) *http.Request {
 	return r
 }
 
+func TestListConfigsRejectsInvalidPagingParams(t *testing.T) {
+	s := testServer(t)
+	h := s.Handler()
+	cases := []string{
+		"/api/configs?page=0&page_size=20",
+		"/api/configs?page=abc&page_size=20",
+		"/api/configs?page=1&page_size=0",
+		"/api/configs?page=1&page_size=9999",
+		"/api/configs?page=1&page_size=abc",
+	}
+	for _, target := range cases {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, requestWithCookie(http.MethodGet, target, testToken(t, "viewer")))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400, body=%s", target, rec.Code, rec.Body.String())
+		}
+	}
+}
+
 func TestHealthEndpoint(t *testing.T) {
 	s := testServer(t)
 	rec := httptest.NewRecorder()

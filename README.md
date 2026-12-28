@@ -85,7 +85,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o par
 ## API 摘要
 
 - 认证：`POST /api/login`、`POST /api/logout`、`GET /api/me`
-- 配置：`GET/POST /api/configs`、`PUT/DELETE /api/configs/{id}`、`POST /api/configs/{id}/toggle`
+- 配置：`GET/POST /api/configs`、`PUT/DELETE /api/configs/{id}`、`POST /api/configs/{id}/toggle`。`GET /api/configs` 不带参数时返回全部配置数组（兼容旧调用）；带 `page`、`page_size`（1~200，默认 20）、`schema`（精确匹配数据库）、`table`（表名不区分大小写子串匹配）任一参数时返回 `{items,total,page,page_size,schemas}`
 - 清理计划：`POST /api/plans/preview`、`GET /api/plans`、`GET /api/plans/{id}`、`POST /api/plans/{id}/items/{itemId}/execute`、`POST /api/plans/{id}/confirm`、`POST /api/plans/{id}/cancel`、`GET /api/plans/{id}/logs`
 - 预创建：`GET /api/precreate/schemas`、`GET /api/precreate/schemas/{schema}/tables`、`POST /api/precreate/plans/preview`、`GET /api/precreate/plans`、`GET /api/precreate/plans/{id}`、`POST /api/precreate/plans/{id}/confirm`、`POST /api/precreate/plans/{id}/cancel`、`GET /api/precreate/plans/{id}/logs`
 - 日志：`GET /api/logs?plan_type=drop|precreate`、`GET /api/audits`

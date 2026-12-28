@@ -235,6 +235,30 @@ tbody tr:last-child td { border-bottom: none; }
   .field-row { grid-template-columns: 1fr; }
 }
 
+/* config filter & pagination */
+.filter-bar {
+  display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap;
+  padding: 14px 18px; border-bottom: 1px solid var(--border); background: #fbfcfe;
+}
+.filter-item { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); min-width: 160px; }
+.filter-item.filter-grow { flex: 1; min-width: 220px; max-width: 420px; }
+.filter-item > select, .filter-item > input {
+  padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px;
+  background: #fff; color: var(--text); height: 36px;
+}
+.filter-item > select:focus, .filter-item > input:focus { outline: 2px solid #bfdbfe; border-color: var(--primary); }
+.filter-item > input::placeholder { color: #b6c0ce; font-style: italic; opacity: 1; }
+.pager {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 12px 18px; border-top: 1px solid var(--border); background: #fbfcfe;
+}
+.pager-info { font-size: 13px; }
+.pager-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pager-size {
+  padding: 5px 8px; border: 1px solid #cbd5e1; border-radius: 7px; font-size: 12px;
+  background: #fff; color: var(--text); margin-right: 4px;
+}
+
 /* precreate schema table list */
 .pc-schema-row { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 3px 0; }
 .pc-expand-btn { width: 22px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--border); background: #fff; border-radius: 6px; color: var(--muted); cursor: pointer; line-height: 1; }

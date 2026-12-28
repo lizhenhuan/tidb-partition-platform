@@ -253,16 +253,71 @@ func (s *Server) validateConfigReq(r *http.Request, req *configRequest) error {
 	return nil
 }
 
+type configPageResponse struct {
+	Items    []model.Config `json:"items"`
+	Total    int64          `json:"total"`
+	Page     int            `json:"page"`
+	PageSize int            `json:"page_size"`
+	Schemas  []string       `json:"schemas"`
+}
+
 func (s *Server) listConfigs(w http.ResponseWriter, r *http.Request, u *Claims) {
-	cfgs, err := s.store.ListConfigs(r.Context(), false)
+	q := r.URL.Query()
+	// 未携带分页/筛选参数时保持旧行为，直接返回全部配置数组，兼容既有调用方。
+	paged := q.Has("page") || q.Has("page_size") || q.Has("schema") || q.Has("table")
+	if !paged {
+		cfgs, err := s.store.ListConfigs(r.Context(), false)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if cfgs == nil {
+			cfgs = []model.Config{}
+		}
+		writeJSON(w, http.StatusOK, cfgs)
+		return
+	}
+	schema := strings.TrimSpace(q.Get("schema"))
+	table := strings.TrimSpace(q.Get("table"))
+	page := 1
+	if raw := strings.TrimSpace(q.Get("page")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 {
+			writeErr(w, http.StatusBadRequest, "无效的页码")
+			return
+		}
+		page = v
+	}
+	pageSize := store.DefaultConfigPageSize
+	if raw := strings.TrimSpace(q.Get("page_size")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > store.MaxConfigPageSize {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("每页条数必须在 1~%d 之间", store.MaxConfigPageSize))
+			return
+		}
+		pageSize = v
+	}
+	items, total, err := s.store.ListConfigsPaged(r.Context(), store.ConfigPageQuery{
+		Schema: schema, Table: table, Page: page, PageSize: pageSize,
+	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if cfgs == nil {
-		cfgs = []model.Config{}
+	schemas, err := s.store.ListConfigSchemas(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	writeJSON(w, http.StatusOK, cfgs)
+	if items == nil {
+		items = []model.Config{}
+	}
+	if schemas == nil {
+		schemas = []string{}
+	}
+	writeJSON(w, http.StatusOK, configPageResponse{
+		Items: items, Total: total, Page: page, PageSize: pageSize, Schemas: schemas,
+	})
 }
 
 func (s *Server) createConfig(w http.ResponseWriter, r *http.Request, u *Claims) {
